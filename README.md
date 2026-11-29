@@ -106,6 +106,7 @@ on-a-pip --scan ~/projects        # review the top author of every repo in a fol
 on-a-pip --quarter                # the quarterly ritual: last 90 days, compared to your last review
 on-a-pip --year 2026              # PIP Wrapped: your year in commits, as a shareable edition
 on-a-pip --outdir ./my-review     # write every artifact at once: review, cards, badge, reference, JSON
+on-a-pip --goal 80                # a bar you set for yourself: the review says whether you cleared it, exit code 3 while you are under it
 on-a-pip --fail-below B           # exit code 3 if the grade is worse than B (a CI gate, serious or otherwise)
 on-a-pip --history                # your grade trend across every saved review of this repo
 on-a-pip --coach                  # coaching mode: a four-week drill plan instead of a verdict
@@ -133,6 +134,7 @@ on-a-pip --json                   # machine-readable review
 - **PIP Wrapped** (`--year`): the year-in-commits edition, with its own dark Wrapped card: busiest month, top award, your catchphrase. `--wrapped-kit DIR` packages the card with ready-to-post text in two lengths, built from your numbers.
 - **Hall of fame stats:** longest commit message (the novel), shortest (the haiku), and your catchphrase, the word your subjects cannot stop using.
 - Report cards chart your commits per month; `--outdir` writes the full artifact set in one run; `--fail-below` turns a grade into a CI gate.
+- **A goal of your own** (`--goal 80`): the gate, pointed at yourself. Set a score and chase it review over review; the run prints "Goal met" or exactly how short you landed, and exits with the gate code while you are under it. With `--json` the outcome rides along as a `goal` object. `--fail-below` stays as the CI spelling for a grade gate, and the two combine.
 - **History** (`--history`): every review is saved locally, so your grade becomes a trend line with bars, not a one-off verdict.
 - **Coaching mode** (`--coach`): four weeks of drills aimed at your three weakest categories, each with a measurable check.
 - **File reviews** (`--blame`): one file, every commit that ever touched it, formally reviewed.
@@ -296,7 +298,7 @@ MIT. Built by [Ghost Developer Studio](https://ghostdeveloperstudio.com).
 
 ![PIP report card](pip-card.svg)
 
-**Grade: C (72/100)** · 39 commits reviewed · Top award: Night Owl · Reviewed 2026-11-29
+**Grade: C (73/100)** · 36 commits reviewed · Top award: Night Owl · Reviewed 2026-11-23
 
 *This section is maintained by [PIP](https://pypi.org/project/on-a-pip/) (`on-a-pip --readme`). The record speaks for itself.*
 <!-- pip:end -->

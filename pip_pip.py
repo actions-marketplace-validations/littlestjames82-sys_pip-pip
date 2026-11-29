@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 # --------------------------------------------------------------------------
 # git collection (read-only)
@@ -185,7 +185,10 @@ def _is_generated(fname: str) -> bool:
     return base in GENERATED_BASENAMES or base.endswith(GENERATED_SUFFIXES)
 
 
-def collect_numstat(repo: str, shas: set[str], cap: int = 5000,
+NUMSTAT_HARD_CAP = 5000
+
+
+def collect_numstat(repo: str, shas: set[str], cap: int = NUMSTAT_HARD_CAP,
                     branch: str | None = None, path: str | None = None,
                     exclude_generated: bool = True):
     """Return (per-commit stats, per-file totals).
@@ -231,6 +234,44 @@ def collect_numstat(repo: str, shas: set[str], cap: int = 5000,
             paths[current].append(fname)
             fa, fd, fc = files.get(fname, (0, 0, 0))
             files[fname] = (fa + added, fd + deleted, fc + 1)
+    return stats, files, paths
+
+
+def numstat_walk_cap(collected: list[Commit], kept: list[Commit],
+                     hard_cap: int = NUMSTAT_HARD_CAP) -> int:
+    """How deep the numstat walk must go to cover the commits being graded.
+
+    `collected` is the list collect_commits returned, in walk order
+    (newest first); `kept` is the filtered subset a review actually
+    grades. collect_numstat only records entries for commits in its
+    sha set, so a walk that reaches the deepest kept commit returns
+    exactly the numbers the full walk returns: everything deeper, and
+    everything outside the kept set, is skipped on read anyway. The
+    cap never exceeds the historical hard cap, so a full-history
+    review weighs exactly what it always weighed. A small slack
+    covers records collect_commits could not parse, which still
+    occupy slots in the walk.
+    """
+    if not kept:
+        return hard_cap
+    positions = {c.sha: i for i, c in enumerate(collected)}
+    deepest = max(positions.get(c.sha, len(collected) - 1) for c in kept)
+    return min(hard_cap, deepest + 1 + 16)
+
+
+def collect_numstat_windowed(repo: str, collected: list[Commit],
+                             kept: list[Commit], **kwargs):
+    """collect_numstat with the walk capped at the graded window.
+
+    Falls back to the full historical walk if the capped walk somehow
+    missed a graded commit, so the numbers can never narrow by
+    accident.
+    """
+    shas = {c.sha for c in kept}
+    cap = numstat_walk_cap(collected, kept)
+    stats, files, paths = collect_numstat(repo, shas, cap=cap, **kwargs)
+    if cap < NUMSTAT_HARD_CAP and any(c.sha not in stats for c in kept):
+        stats, files, paths = collect_numstat(repo, shas, **kwargs)
     return stats, files, paths
 
 
@@ -516,12 +557,13 @@ def _run_org(args) -> int:
                 commits = collect_commits(dest, args.max_commits)
                 if not commits:
                     continue
+                collected = commits
                 commits, excl_a = filter_excluded_authors(
                     commits, split_flag_values(getattr(args, "exclude_author", None)))
                 if not commits:
                     continue
-                stats, file_totals, paths_by_sha = collect_numstat(
-                    dest, {c.sha for c in commits})
+                stats, file_totals, paths_by_sha = collect_numstat_windowed(
+                    dest, collected, commits)
                 for c in commits:
                     if c.sha in stats:
                         c.added, c.deleted, c.files = stats[c.sha]
@@ -531,8 +573,8 @@ def _run_org(args) -> int:
                 if not commits:
                     continue
                 if excl_p:
-                    stats, file_totals, paths_by_sha = collect_numstat(
-                        dest, {c.sha for c in commits})
+                    stats, file_totals, paths_by_sha = collect_numstat_windowed(
+                        dest, collected, commits)
                     for c in commits:
                         if c.sha in stats:
                             c.added, c.deleted, c.files = stats[c.sha]
@@ -2197,10 +2239,12 @@ def scan_repos(root: str, persona: str = "corporate", today: date | None = None,
             commits = collect_commits(path, max_commits)
             if not commits:
                 continue
+            collected = commits
             commits, excl_a = filter_excluded_authors(commits, exclude_authors or [])
             if not commits:
                 continue
-            stats, file_totals, paths_by_sha = collect_numstat(path, {c.sha for c in commits})
+            stats, file_totals, paths_by_sha = collect_numstat_windowed(
+                path, collected, commits)
             for c in commits:
                 if c.sha in stats:
                     c.added, c.deleted, c.files = stats[c.sha]
@@ -2209,8 +2253,8 @@ def scan_repos(root: str, persona: str = "corporate", today: date | None = None,
             if not commits:
                 continue
             if excl_p:
-                stats, file_totals, paths_by_sha = collect_numstat(
-                    path, {c.sha for c in commits})
+                stats, file_totals, paths_by_sha = collect_numstat_windowed(
+                    path, collected, commits)
                 for c in commits:
                     if c.sha in stats:
                         c.added, c.deleted, c.files = stats[c.sha]
@@ -2676,6 +2720,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="review only the commits that touched this file")
     ap.add_argument("--fail-below", choices=["A", "B", "C", "D", "F"], metavar="GRADE",
                     help="exit with code 3 if the overall grade is worse than GRADE (a novelty CI gate; not an employment tool)")
+    ap.add_argument("--goal", type=float, metavar="SCORE",
+                    help="a target you set for yourself: print whether the overall score meets SCORE (0 to 100), and exit with code 3 while it is under it")
     ap.add_argument("--include-bots", action="store_true",
                     help="include bot authors (dependabot and friends) instead of excluding them by default")
     ap.add_argument("--tz", metavar="TZ",
@@ -2786,6 +2832,7 @@ def main(argv: list[str] | None = None) -> int:
                                   branch=args.branch, path=args.path)
         if not commits:
             raise PipError("this repository has no commits yet. Management cannot review potential.")
+        collected = commits
         commits = scope_commits(commits, args.days)
         if args.since or args.until:
             try:
@@ -2806,8 +2853,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"on-a-pip: {len(commits):,} commits in the record; weighing the "
                   "evidence (line counts can take a moment on large histories)...",
                   file=sys.stderr)
-        stats, file_totals, paths_by_sha = collect_numstat(
-            repo, {c.sha for c in commits}, branch=args.branch, path=args.path,
+        stats, file_totals, paths_by_sha = collect_numstat_windowed(
+            repo, collected, commits, branch=args.branch, path=args.path,
             exclude_generated=not args.include_generated)
         for c in commits:
             if c.sha in stats:
@@ -2826,8 +2873,8 @@ def main(argv: list[str] | None = None) -> int:
         if excl_path_n:
             # Refresh the file totals so the excluded churn leaves the
             # record entirely, not just the commit list.
-            stats, file_totals, paths_by_sha = collect_numstat(
-                repo, {c.sha for c in commits}, branch=args.branch, path=args.path,
+            stats, file_totals, paths_by_sha = collect_numstat_windowed(
+                repo, collected, commits, branch=args.branch, path=args.path,
                 exclude_generated=not args.include_generated)
             for c in commits:
                 if c.sha in stats:
@@ -2894,17 +2941,38 @@ def main(argv: list[str] | None = None) -> int:
         print("Note: you are reviewing someone else's record. PIP is a joke best "
               "told by the person themselves; share it with them, not about them.",
               file=sys.stderr)
+    goal_info = None
+    goal_line = None
+    if args.goal is not None:
+        score = review.overall_score
+        met = score >= args.goal
+        goal_info = {"target": args.goal, "score": round(score, 1),
+                     "met": met,
+                     "short_by": round(max(args.goal - score, 0.0), 1)}
+        if met:
+            goal_line = f"Goal met: {score:.1f} >= {args.goal:g}"
+        else:
+            goal_line = (f"Goal missed: {score:.1f} vs goal {args.goal:g}, "
+                         f"{args.goal - score:.1f} short")
     if args.coach and args.json:
-        print(json.dumps({"coach": coach_to_json(review),
-                          "review": review_to_json(review)}, indent=2, default=str))
+        payload = {"coach": coach_to_json(review),
+                   "review": review_to_json(review)}
+        if goal_info is not None:
+            payload["goal"] = goal_info
+        print(json.dumps(payload, indent=2, default=str))
     elif args.json:
-        print(json.dumps(review_to_json(review), indent=2, default=str))
+        payload = review_to_json(review)
+        if goal_info is not None:
+            payload["goal"] = goal_info
+        print(json.dumps(payload, indent=2, default=str))
     elif args.coach:
         print(render_coach(review))
     elif args.year:
         print(render_wrapped(review, args.year))
     else:
         print(render_terminal(review, previous=previous))
+    if goal_line is not None and not args.json:
+        print(goal_line)
     if not args.blame:
         save_current(progress_key, review)
     if args.md:
@@ -2993,6 +3061,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"on-a-pip: grade {review.overall_letter} is below the required "
                   f"{args.fail_below}. The gate has spoken.", file=sys.stderr)
             return 3
+    if args.goal is not None and review.overall_score < args.goal:
+        return 3
     return 0
 
 

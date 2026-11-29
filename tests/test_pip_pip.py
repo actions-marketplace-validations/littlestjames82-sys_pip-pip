@@ -1729,3 +1729,133 @@ class V12FeaturesTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         with open(svg_path, encoding="utf-8") as f:
             self.assertTrue(f.read(200).startswith("<svg"))
+
+
+class V13FeaturesTest(unittest.TestCase):
+    """1.6.0: --goal (the self-challenge spelling of the gate) and the
+    windowed numstat walk (the weighing pass stops at the graded window)."""
+
+    def _quiet_main(self, argv):
+        import contextlib
+        import io
+        buf = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
+            rc = pip_pip.main(argv)
+        return rc, buf.getvalue()
+
+    # -- --goal ------------------------------------------------------
+
+    def test_goal_met_prints_line_and_exits_zero(self):
+        MessyDevTest.setUpClass()
+        repo = MessyDevTest.repo
+        score = MessyDevTest.review.overall_score
+        rc, out = self._quiet_main([repo, "--goal", "10"])
+        self.assertEqual(rc, 0)
+        self.assertIn(f"Goal met: {score:.1f} >= 10", out)
+
+    def test_goal_missed_prints_gap_and_exits_with_gate_code(self):
+        MessyDevTest.setUpClass()
+        repo = MessyDevTest.repo
+        score = MessyDevTest.review.overall_score
+        rc, out = self._quiet_main([repo, "--goal", "99"])
+        # The gate code is 3, the same code --fail-below has always used.
+        self.assertEqual(rc, 3)
+        self.assertIn(
+            f"Goal missed: {score:.1f} vs goal 99, {99 - score:.1f} short", out)
+
+    def test_goal_and_fail_below_both_apply(self):
+        MessyDevTest.setUpClass()
+        repo = MessyDevTest.repo  # grade C: clears a D gate, misses a B gate
+        rc, _ = self._quiet_main([repo, "--goal", "10", "--fail-below", "D"])
+        self.assertEqual(rc, 0)
+        rc, _ = self._quiet_main([repo, "--goal", "10", "--fail-below", "B"])
+        self.assertEqual(rc, 3)
+        rc, _ = self._quiet_main([repo, "--goal", "99", "--fail-below", "D"])
+        self.assertEqual(rc, 3)
+
+    def test_goal_json_key_only_with_goal(self):
+        MessyDevTest.setUpClass()
+        repo = MessyDevTest.repo
+        score = MessyDevTest.review.overall_score
+        rc, out = self._quiet_main([repo, "--json", "--goal", "10"])
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertIn("goal", data)
+        self.assertEqual(data["goal"]["target"], 10.0)
+        self.assertEqual(data["goal"]["score"], round(score, 1))
+        self.assertTrue(data["goal"]["met"])
+        self.assertEqual(data["goal"]["short_by"], 0.0)
+        rc, out = self._quiet_main([repo, "--json"])
+        self.assertEqual(rc, 0)
+        self.assertNotIn("goal", json.loads(out))
+        rc, out = self._quiet_main([repo, "--json", "--goal", "99"])
+        self.assertEqual(rc, 3)
+        data = json.loads(out)
+        self.assertFalse(data["goal"]["met"])
+        self.assertEqual(data["goal"]["short_by"], round(99 - score, 1))
+
+    # -- windowed numstat ---------------------------------------------
+
+    def _fake_commits(self, n):
+        when = datetime(2026, 1, 1, tzinfo=UTC)
+        return [pip_pip.Commit(sha=f"{i:040x}", author="Dev", email="d@e.c",
+                               when=when, subject="s", body="")
+                for i in range(n)]
+
+    def test_numstat_walk_cap_tracks_window(self):
+        collected = self._fake_commits(100)
+        self.assertEqual(pip_pip.numstat_walk_cap(collected, []), 5000)
+        self.assertEqual(pip_pip.numstat_walk_cap(collected, collected[:3]), 19)
+        self.assertEqual(pip_pip.numstat_walk_cap(collected, collected), 116)
+        big = self._fake_commits(6000)
+        self.assertEqual(pip_pip.numstat_walk_cap(big, big), 5000)
+
+    def _churn_repo(self, tmp, n=12):
+        repo = os.path.join(tmp, "churn")
+        make_repo(repo)
+        for i in range(n):
+            commit(repo, at(200 - i * 10, 10),
+                   f"explained change number {i} for the record",
+                   files={"app.py": f"seed of commit {i}\n"} if i == 0 else None,
+                   append={"app.py": f"extra line from commit {i}\n"}
+                   if i > 0 else None)
+        return repo
+
+    def test_windowed_numstat_matches_full_walk(self):
+        tmp = tempfile.mkdtemp()
+        repo = self._churn_repo(tmp)
+        collected = pip_pip.collect_commits(repo, 10000)
+        self.assertEqual(len(collected), 12)
+        for kept in (collected[:4], collected[:1], collected[::3], collected):
+            self.assertLess(pip_pip.numstat_walk_cap(collected, kept), 5000)
+            windowed = pip_pip.collect_numstat_windowed(repo, collected, kept)
+            full = pip_pip.collect_numstat(repo, {c.sha for c in kept})
+            self.assertEqual(windowed, full)
+
+    def test_windowed_review_matches_full_review(self):
+        tmp = tempfile.mkdtemp()
+        repo = self._churn_repo(tmp)
+        markers = pip_pip.collect_markers(repo)
+
+        def build(windowed):
+            collected = pip_pip.collect_commits(repo, 10000)
+            kept = collected[:5]
+            if windowed:
+                stats, totals, paths = pip_pip.collect_numstat_windowed(
+                    repo, collected, kept)
+            else:
+                stats, totals, paths = pip_pip.collect_numstat(
+                    repo, {c.sha for c in kept})
+            for c in kept:
+                if c.sha in stats:
+                    c.added, c.deleted, c.files = stats[c.sha]
+                    c.paths = tuple(paths.get(c.sha, ()))
+            return pip_pip.analyze(repo, kept, markers, None, date.today(),
+                                   file_totals=totals)
+
+        a = build(True)
+        b = build(False)
+        self.assertEqual(a.overall_score, b.overall_score)
+        self.assertEqual([c.score for c in a.categories],
+                         [c.score for c in b.categories])

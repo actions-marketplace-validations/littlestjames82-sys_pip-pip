@@ -3,6 +3,30 @@
 All notable changes to PIP (PyPI: `on-a-pip`) are recorded here. Versions are
 the tool's own; the record is the record.
 
+## 1.6.0 (Nov 29, 2026)
+
+- **A goal of your own.** `--goal SCORE` sets a personal target for the
+  overall score: the review prints "Goal met: 72.1 >= 70" when you clear
+  it, or "Goal missed: 72.1 vs goal 80, 7.9 short" when you land under
+  it, and the run exits with the gate code (3) while you are under it.
+  With `--json`, the outcome rides along as a `goal` object, present
+  only when the flag is used. `--fail-below GRADE` is unchanged: it
+  remains the CI gate spelling, and the two flags combine, with the
+  gate tripping if either one misses.
+- **Windowed weighing.** The line-count pass now walks only as far as
+  the commits being graded. A review capped with `--max-commits`, or
+  narrowed by `--days`, `--since`/`--until`, or author and path
+  exclusions, no longer pays for a 5,000-commit walk it will not use;
+  the pass stops once it has covered the graded window, with a
+  fallback to the full walk if the estimate ever falls short. The
+  numbers are unchanged: the pass only ever recorded the graded
+  commits, and a full-history review weighs exactly what it always
+  weighed. In the sandbox benchmark on psf/requests (6,496 commits), a
+  `--max-commits 1000` review drops from 2.4 to 3.0 s down to about
+  1.5 s; the full review is unchanged. Marker collection is
+  deliberately untouched: it reads the current tree, not the history,
+  so the window has nothing to narrow there.
+
 ## 1.5.0 (Nov 29, 2026)
 
 - **Exclusions.** `--exclude-author TEXT` leaves an author's commits out
