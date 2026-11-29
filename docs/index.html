@@ -90,6 +90,8 @@ evidence drawn from your own commits, 21 awards, shareable report cards, and a 3
 only appeal process that has ever worked: improve the record. Choose your manager: Corporate, Startup CTO,
 Supportive Lead, Passive-Aggressive Middle Manager, Pirate Captain, or Noir Detective. The evidence never
 changes. The tone absolutely does.</p>
+<p>Or set yourself a target: <code>--goal 80</code>, and the review ends by reporting met or missed.
+<code>--fail-below</code> remains for CI gates.</p>
 
 <h2>Famous projects, formally reviewed</h2>
 <div class="cards">
@@ -125,6 +127,8 @@ PIP reviewed its own author too: a B, with a Follow-through D, because the tool'
   <li><b>Squash-merge-heavy histories carry an authorship note:</b> the grade belongs to whoever pressed the merge button.</li>
   <li><b>Every review carries an authorship check:</b> how much of the record is the reviewed author's own work, and a plain flag when the bulk of the history was inherited, as with a rebranded fork.</li>
   <li><b><code>--tz Europe/Berlin</code></b> grades in your timezone, not the server's.</li>
+  <li><b>Blame honors <code>.git-blame-ignore-revs</code>.</b> A mass-reformat commit stops owning the TODOs it only swept through.</li>
+  <li><b>People and paths can be left out entirely.</b> <code>--exclude-author</code> and <code>--exclude-path</code> drop commits from the review before anything is graded, and the report prints what was excluded.</li>
 </ul>
 </div>
 
@@ -140,6 +144,9 @@ org boards, authorship checks, and a Wrapped mode for your year in commits are a
 
 <img src="assets/sample-share-card.svg" alt="PIP share card" style="width:100%; border:1px solid var(--line); border-radius:8px;">
 <p class="caption">The 1200x630 share card (<code>--share</code>), sized for social posts.</p>
+
+<img src="assets/sample-share-card-dps.png" alt="PIP share card rendered as a PNG, from a Dead Projects Society review" style="width:100%; border:1px solid var(--line); border-radius:8px;">
+<p class="caption">The same card as a real PNG (<code>--share card.png</code>), for the places that ignore SVG. This one is a real review: Dead Projects Society, A 91.</p>
 
 <footer>
   <span>PIP is built by <a href="https://ghostdeveloperstudio.com">Ghost Developer Studio</a>. MIT licensed.</span>
