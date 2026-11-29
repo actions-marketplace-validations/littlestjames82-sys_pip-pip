@@ -26,6 +26,8 @@ pip install on-a-pip
 
 (or keep it isolated: `pipx install on-a-pip`. The project site lives at https://littlestjames82-sys.github.io/pip-pip/)
 
+If PIP graded you fairly, or unfairly but accurately, [star the repo](https://github.com/littlestjames82-sys/pip-pip) so other developers can find it.
+
 Then, inside any git repository:
 
 ```
@@ -67,6 +69,8 @@ PIP clones the repo into a temp folder, reviews it, and deletes the clone when i
 - **Consistency.** Active days versus silent stretches, longest streak, longest disappearance.
 
 Then it does what any good PIP does: it writes you a **30-day improvement plan**, generated from your three weakest categories, and signs off with the only appeal process that has ever worked: improve the record.
+
+Every formula, weight, and threshold behind these grades is published in the [grading rubric](https://littlestjames82-sys.github.io/pip-pip/rubric.html). If you disagree with a grade, the rubric is where the argument starts.
 
 ## Awards
 
@@ -292,11 +296,11 @@ MIT. Built by [Ghost Developer Studio](https://ghostdeveloperstudio.com).
 <!-- pip:start -->
 ## My PIP review
 
-![My PIP grade](pip-badge.svg)
+[![My PIP grade](pip-badge.svg)](https://github.com/littlestjames82-sys/pip-pip)
 
-![Authorship](pip-authorship-badge.svg)
+[![Authorship](pip-authorship-badge.svg)](https://github.com/littlestjames82-sys/pip-pip)
 
-![PIP report card](pip-card.svg)
+[![PIP report card](pip-card.svg)](https://github.com/littlestjames82-sys/pip-pip)
 
 **Grade: C (72/100)** · 41 commits reviewed · Top award: Night Owl · Reviewed 2026-11-29
 

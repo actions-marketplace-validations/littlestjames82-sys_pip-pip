@@ -1489,13 +1489,15 @@ class AuthorshipBadgeTest(unittest.TestCase):
             self.assertEqual(f.read(), pip_pip.render_authorship_badge(review))
         with open(os.path.join(repo, "README.md")) as f:
             text = f.read()
-        grade_line = "![My PIP grade](pip-badge.svg)"
-        auth_line = "![Authorship](pip-authorship-badge.svg)"
+        grade_line = ("[![My PIP grade](pip-badge.svg)]"
+                      "(https://github.com/littlestjames82-sys/pip-pip)")
+        auth_line = ("[![Authorship](pip-authorship-badge.svg)]"
+                     "(https://github.com/littlestjames82-sys/pip-pip)")
         self.assertIn(grade_line, text)
         self.assertIn(auth_line, text)
         self.assertLess(text.index(grade_line), text.index(auth_line))
         self.assertLess(text.index(auth_line),
-                        text.index("![PIP report card](pip-card.svg)"))
+                        text.index("[![PIP report card](pip-card.svg)]"))
 
     def test_readme_section_default_is_unchanged_shape(self):
         # The section still opens with the grade badge and closes with
@@ -1504,6 +1506,21 @@ class AuthorshipBadgeTest(unittest.TestCase):
         self.assertTrue(section.startswith(pip_pip.README_START))
         self.assertTrue(section.endswith(pip_pip.README_END))
         self.assertIn("The record speaks for itself.", section)
+
+    def test_readme_section_images_link_to_the_repo(self):
+        # 1.7.0: every image in the section is wrapped in a link to the
+        # PIP repo, github-readme-stats style, so a profile showing the
+        # card is one click from the tool. Nothing else in the section
+        # changed: the grade line and footer stay byte-identical.
+        section = pip_pip.render_readme_section(self.solo_review)
+        repo = "https://github.com/littlestjames82-sys/pip-pip"
+        for alt, fname in (("My PIP grade", "pip-badge.svg"),
+                           ("Authorship", "pip-authorship-badge.svg"),
+                           ("PIP report card", "pip-card.svg")):
+            self.assertIn(f"[![{alt}]({fname})]({repo})", section)
+            self.assertNotIn(f"\n![{alt}]({fname})\n", section)
+        self.assertIn("**Grade: ", section)
+        self.assertIn("commits reviewed · Top award: ", section)
 
 
 class V12FeaturesTest(unittest.TestCase):

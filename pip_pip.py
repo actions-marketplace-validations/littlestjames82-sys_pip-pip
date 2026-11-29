@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 
-__version__ = "1.6.0"
+__version__ = "1.7.0"
 
 # --------------------------------------------------------------------------
 # git collection (read-only)
@@ -2410,9 +2410,9 @@ def render_readme_section(review: Review, card_file: str = "pip-card.svg",
     return (
         f"{README_START}\n"
         f"## My PIP review\n\n"
-        f"![My PIP grade]({badge_file})\n\n"
-        f"![Authorship]({authorship_badge_file})\n\n"
-        f"![PIP report card]({card_file})\n\n"
+        f"[![My PIP grade]({badge_file})](https://github.com/littlestjames82-sys/pip-pip)\n\n"
+        f"[![Authorship]({authorship_badge_file})](https://github.com/littlestjames82-sys/pip-pip)\n\n"
+        f"[![PIP report card]({card_file})](https://github.com/littlestjames82-sys/pip-pip)\n\n"
         f"**Grade: {review.overall_letter} ({review.overall_score:.0f}/100)** · "
         f"{review.total_commits} commits reviewed · Top award: {award} · "
         f"Reviewed {review.review_date.isoformat()}\n\n"

@@ -3,6 +3,24 @@
 All notable changes to PIP (PyPI: `on-a-pip`) are recorded here. Versions are
 the tool's own; the record is the record.
 
+## 1.7.0 (Nov 29, 2026)
+
+- **The README section links back.** The three images in the section
+  `--readme` maintains (grade badge, authorship badge, report card) are
+  now each wrapped in a link to the PIP repo, the way github-readme-stats
+  and its kin have always done it: a profile showing the card is one
+  click from the tool. Nothing else in the section changed, and the
+  section is still yours to delete whole.
+- **The rubric is published.** The project site gains a rubric page
+  (docs/rubric.html) with the five category formulas, every weight and
+  threshold, and the letter bands, all read off the grading code itself.
+  The site and the README both link to it where the grades are
+  discussed.
+- **A star ask, in our own docs only.** The README quickstart ends with
+  one line asking readers who found PIP useful to star the repo. The ask
+  lives in PIP's setup docs, never in the card or any artifact PIP
+  writes into someone else's repository.
+
 ## 1.6.0 (Nov 29, 2026)
 
 - **A goal of your own.** `--goal SCORE` sets a personal target for the
