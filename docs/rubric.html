@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The PIP grading rubric: how every grade is computed</title>
+<meta name="description" content="The published rubric behind PIP's grades: the five categories, the evidence each one reads, every weight and threshold, and the letter bands. Plain arithmetic, no AI.">
+<meta property="og:title" content="The PIP grading rubric">
+<meta property="og:description" content="Five categories, published formulas, letter bands from A (88) to F (below 42). Deterministic arithmetic over your own git record.">
+<meta property="og:type" content="website">
+<style>
+  :root { --paper:#fdfcf8; --ink:#1d1a16; --muted:#6f6a5e; --line:#d8d2c4; --accent:#b3261e; --gold:#8a6d1a; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:#ece7da; color:var(--ink); font-family: Georgia, 'Times New Roman', serif; }
+  .sheet { max-width: 880px; margin: 0 auto; background: var(--paper); padding: 48px 40px 40px; box-shadow: 0 2px 24px rgba(30,25,15,.18); }
+  header.top { display:flex; justify-content:space-between; align-items:flex-start; border-bottom: 3px double var(--ink); padding-bottom: 14px; }
+  .form-no { font-size: 12px; letter-spacing: .18em; color: var(--muted); text-transform: uppercase; }
+  .stamp { border: 3px solid var(--accent); color: var(--accent); font-weight: bold; letter-spacing: .14em;
+           padding: 6px 12px; transform: rotate(4deg); font-size: 14px; text-transform: uppercase; border-radius: 4px; }
+  h1 { font-size: 40px; line-height: 1.1; margin: 30px 0 6px; }
+  h1 .pip { color: var(--accent); }
+  .sub { color: var(--muted); font-size: 16.5px; line-height: 1.55; max-width: 680px; }
+  h2 { font-size: 25px; margin: 38px 0 6px; border-bottom: 1px solid var(--line); padding-bottom: 6px; }
+  p, li { font-size: 16.5px; line-height: 1.6; }
+  table { border-collapse: collapse; margin: 14px 0; width: 100%; }
+  th, td { border: 1px solid var(--line); padding: 8px 12px; text-align: left; font-size: 15.5px; line-height: 1.45; }
+  th { background: #f5f1e6; }
+  .formula { background:#f5f1e6; border:1px solid var(--line); border-radius: 8px; padding: 10px 18px; margin: 12px 0;
+             font-family: Menlo, Consolas, monospace; font-size: 14.5px; line-height: 1.6; overflow-x: auto; }
+  .notice { border: 2px solid var(--accent); border-radius: 8px; padding: 12px 18px; margin: 26px 0; }
+  .notice b { color: var(--accent); letter-spacing: .06em; }
+  footer { border-top: 3px double var(--ink); margin-top: 40px; padding-top: 14px; color: var(--muted); font-size: 14.5px;
+           display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+  footer a { color: var(--ink); }
+  @media (max-width: 640px) { .sheet { padding: 30px 20px; } h1 { font-size: 30px; } }
+</style>
+</head>
+<body>
+<div class="sheet">
+
+<header class="top">
+  <div>
+    <div class="form-no">Form PIP-2026 &middot; Appendix A</div>
+    <div class="form-no">Subject: The Grading Itself</div>
+  </div>
+  <div class="stamp">Published</div>
+</header>
+
+<h1>How <span class="pip">PIP</span> grades: the rubric</h1>
+<p class="sub">Every grade PIP issues is plain arithmetic over your own git record: no AI, no model, no
+server, and no hidden weighting. This page is the whole formula book. If you disagree with a grade,
+this is where the argument starts, and the formulas below are the ones the tool actually runs.</p>
+
+<h2>The letter bands</h2>
+<p>Each of the five categories is scored from 0 to 100. The overall score is the plain average of the
+five, and one set of bands turns any score, category or overall, into a letter:</p>
+<table>
+  <tr><th>Letter</th><th>Score</th><th>The verdict that ships with it</th></tr>
+  <tr><td><b>A</b></td><td>88 to 100</td><td>Exceeds expectations. Management is as surprised as you are.</td></tr>
+  <tr><td><b>B</b></td><td>74 to 87</td><td>Meets and often exceeds expectations. Keep doing most of this.</td></tr>
+  <tr><td><b>C</b></td><td>58 to 73</td><td>Meets some expectations. There is a conversation to be had.</td></tr>
+  <tr><td><b>D</b></td><td>42 to 57</td><td>Partially meets expectations. This plan exists for a reason.</td></tr>
+  <tr><td><b>F</b></td><td>below 42</td><td>Does not yet meet expectations. The plan below is not optional.</td></tr>
+</table>
+
+<h2>Communication</h2>
+<p>Evidence: the subject line and body of every commit in the reviewed record. A message counts as
+vague when its subject is under 8 characters, when every word in it comes from the tool's vague-word
+list ("stuff", "wip", "fix", "misc", "changes", "update", "asdf" and their friends), or when it has
+at most two words, at most one of them meaningful, and under 16 characters.</p>
+<div class="formula">score = 100 &minus; (vague share &times; 110) &minus; 18 if the average subject is under 14 characters + (share of commits with a body &times; 10)</div>
+<p>The vague share can pull the score below zero on its own; like every category, the result is
+clamped to 0 to 100. Writing an actual explanation in the body is the only positive term in the book.</p>
+
+<h2>Reliability</h2>
+<p>Evidence: commit timestamps, reverts, and fix commits. A night commit is one made between 10pm
+and 5am. A fix commit is a subject starting with "fix", "fixes", "fixed", "fixup", "hotfix" or
+"bugfix".</p>
+<div class="formula">score = 100 &minus; (night share &times; 45) &minus; (revert share &times; 160) &minus; (fix share &times; 35)</div>
+<p>Reverts are priced as the most expensive habit in the book: a record that is one revert in sixteen
+loses ten points. Commits shipped on a Friday at or after 4pm are counted and quoted in the evidence,
+but they deduct nothing. The grade judges what went wrong, not when you like to ship.</p>
+
+<h2>Follow-through</h2>
+<p>Evidence: the TODO, FIXME and XXX markers still sitting in the current tree, found with
+<code>git grep</code> (at most 300 are collected). Ages come from <code>git blame</code> on a bounded
+sample of 80 markers, and blame honors <code>.git-blame-ignore-revs</code> when the repo carries one,
+so a mass-reformat commit stops owning the TODOs it only swept through.</p>
+<div class="formula">score = 100 &minus; min(45, marker count &times; 2.5) &minus; min(35, oldest marker's age in years &times; 12)</div>
+<p>Eighteen open TODOs max out the count term. The age term is why a single ancient TODO can hold a
+grade down for years: it is, formally, a promise in default.</p>
+
+<h2>Judgment</h2>
+<p>Evidence: the spots in the current tree labelled temporary, and the commits openly checked in as
+work in progress. A spot counts when its marker kind is HACK or TEMPORARY, or when its text matches
+"temp", "temporary", "hack", "workaround", "for now" or "quick fix".</p>
+<div class="formula">score = 92 &minus; min(40, temporary count &times; 4) &minus; (WIP commits &times; 1.5) &minus; min(30, oldest temporary's age in years &times; 10)</div>
+<p>Judgment is the one category that does not start at 100. It starts at 92, and the formula above
+is the entire explanation the tool offers.</p>
+
+<h2>Consistency</h2>
+<p>Evidence: the calendar. Active days are the distinct dates with at least one commit; the span runs
+from the first active day to the last; the longest disappearance is the largest gap between
+consecutive active days.</p>
+<div class="formula">score = 45 + (active days &divide; span days &times; 65) &minus; min(25, longest gap in days &divide; 30)</div>
+<p>A record active every single day of its span scores 110 before clamping. Each 30 days of the
+longest disappearance costs one point, up to 25.</p>
+
+<h2>Who gets reviewed, and what never counts</h2>
+<ul>
+  <li><b>One identity, one employee.</b> Commits are grouped by author email, so one person under two
+  names is reviewed once. <code>git log</code> runs with <code>--use-mailmap</code>, and a
+  <code>Co-authored-by:</code> trailer earns the co-author shared credit for that commit. By default
+  the most prolific identity in the record is reviewed.</li>
+  <li><b>Bots are excluded by default.</b> Identities matching "[bot]", a "-bot" or "_bot" ending,
+  dependabot, renovate, github-actions, pre-commit-ci, codecov, bors, mergify, semantic-release,
+  release-please, imgbot, allcontributors, deepsource, sonarcloud or snyk never enter the record.
+  <code>--include-bots</code> lets them in.</li>
+  <li><b>Time is graded where it happened.</b> Each commit keeps the UTC offset recorded on it, so
+  11pm means 11pm in the author's own timezone, not the reader's. <code>--tz Europe/Berlin</code>
+  re-grades the whole record in one chosen zone instead.</li>
+  <li><b>Generated churn does not count.</b> Lockfiles (package-lock.json, yarn.lock, Cargo.lock,
+  go.sum and their peers) and minified files (.min.js, .min.css) are left out of the line counts.</li>
+  <li><b>Deterministic, end to end.</b> Same record, same flags, same grade, on any machine. The
+  personas (Corporate, Startup CTO, and the rest) change the wording of the review and never the
+  numbers.</li>
+</ul>
+
+<div class="notice"><b>NOT FOR EMPLOYMENT DECISIONS.</b> PIP grades a commit record, not a person,
+and it reads best when the person reading it is the person who wrote the commits. That sentence is
+printed on every report PIP writes, this page included.</div>
+
+<p>Back to <a href="index.html">the review itself</a>, or read the formulas where they live, in
+<a href="https://github.com/littlestjames82-sys/pip-pip">the one Python file that runs them</a>.</p>
+
+<footer>
+  <span>PIP is built by <a href="https://ghostdeveloperstudio.com">Ghost Developer Studio</a>. MIT licensed.</span>
+  <span><a href="https://github.com/littlestjames82-sys/pip-pip">GitHub</a> &middot; <a href="https://pypi.org/project/on-a-pip/">PyPI</a></span>
+</footer>
+
+</div>
+</body>
+</html>

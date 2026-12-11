@@ -3,6 +3,84 @@
 All notable changes to PIP (PyPI: `on-a-pip`) are recorded here. Versions are
 the tool's own; the record is the record.
 
+## 1.7.0 (Nov 29, 2026)
+
+- **The README section links back.** The three images in the section
+  `--readme` maintains (grade badge, authorship badge, report card) are
+  now each wrapped in a link to the PIP repo, the way github-readme-stats
+  and its kin have always done it: a profile showing the card is one
+  click from the tool. Nothing else in the section changed, and the
+  section is still yours to delete whole.
+- **The rubric is published.** The project site gains a rubric page
+  (docs/rubric.html) with the five category formulas, every weight and
+  threshold, and the letter bands, all read off the grading code itself.
+  The site and the README both link to it where the grades are
+  discussed.
+- **A star ask, in our own docs only.** The README quickstart ends with
+  one line asking readers who found PIP useful to star the repo. The ask
+  lives in PIP's setup docs, never in the card or any artifact PIP
+  writes into someone else's repository.
+
+## 1.6.0 (Nov 29, 2026)
+
+- **A goal of your own.** `--goal SCORE` sets a personal target for the
+  overall score: the review prints "Goal met: 72.1 >= 70" when you clear
+  it, or "Goal missed: 72.1 vs goal 80, 7.9 short" when you land under
+  it, and the run exits with the gate code (3) while you are under it.
+  With `--json`, the outcome rides along as a `goal` object, present
+  only when the flag is used. `--fail-below GRADE` is unchanged: it
+  remains the CI gate spelling, and the two flags combine, with the
+  gate tripping if either one misses.
+- **Windowed weighing.** The line-count pass now walks only as far as
+  the commits being graded. A review capped with `--max-commits`, or
+  narrowed by `--days`, `--since`/`--until`, or author and path
+  exclusions, no longer pays for a 5,000-commit walk it will not use;
+  the pass stops once it has covered the graded window, with a
+  fallback to the full walk if the estimate ever falls short. The
+  numbers are unchanged: the pass only ever recorded the graded
+  commits, and a full-history review weighs exactly what it always
+  weighed. In the sandbox benchmark on psf/requests (6,496 commits), a
+  `--max-commits 1000` review drops from 2.4 to 3.0 s down to about
+  1.5 s; the full review is unchanged. Marker collection is
+  deliberately untouched: it reads the current tree, not the history,
+  so the window has nothing to narrow there.
+
+## 1.5.0 (Nov 29, 2026)
+
+- **Exclusions.** `--exclude-author TEXT` leaves an author's commits out
+  of the review entirely (name or email match, the same matching
+  `--author` uses), and `--exclude-path PATH` leaves out every commit
+  that touches only a path prefix or glob. Both flags repeat and take
+  comma-separated values, both reach every mode that collects commits
+  (review, leaderboard, head to head, Wrapped, scan, org), and the
+  report prints what was left out: "N commits excluded by
+  --exclude-author", counted the way the record counts everything else.
+  Excluded churn leaves the file totals too, not just the commit list.
+- **`.git-blame-ignore-revs` is honored.** When the file sits at the
+  repo root, marker aging passes it to git blame, so a mass-reformat
+  commit stops owning the TODO lines it only swept through. Repos
+  without the file review exactly as before.
+- **PNG share card.** `--share card.png` now writes the 1200x630 share
+  card as a real PNG, rendered by a small rasterizer built into the
+  tool: embedded glyph outlines (extracted from the DejaVu fonts),
+  supersampled fills, and a zlib encoder, still nothing but the
+  standard library. Any other file name keeps writing the SVG.
+- **JSON parity.** Two modes silently ignored `--json`. `--history`
+  printed its text table anyway; it now prints the saved entries as
+  JSON. `--coach --json` printed the review but dropped the coaching
+  plan; it now prints the plan and the review together. Every other
+  mode was audited and already answered in JSON.
+- **Action fix.** The Marketplace Action's commit step now adds
+  `pip-authorship-badge.svg` alongside the card and grade badge, so
+  the authorship badge its README section references is committed
+  instead of left as a broken image.
+- **PyPI metadata.** The keyword list grows the terms people actually
+  search by (cli, git-history, wrapped) and the package gains the
+  Environment :: Console classifier. Nothing about the tool changes.
+- Reviews of record reproduce exactly as before: no grade, finding, or
+  default output moves. The new behavior is opt-in flags, a file the
+  repo opts into, and output formats that were missing.
+
 ## 1.4.1 (Nov 24, 2026)
 
 - **GitHub Marketplace release.** The PIP Review Action is published to

@@ -1,7 +1,5 @@
 # PIP: your git history just put you on a Performance Improvement Plan
 
-PIP is a free, MIT-licensed tool by Ghost Developer Studio (https://ghostdeveloperstudio.com/pip/) that writes a formal performance review of a programmer from their own git history, entirely on their own machine. Pure Python, zero dependencies.
-
 [![PyPI](https://img.shields.io/pypi/v/on-a-pip)](https://pypi.org/project/on-a-pip/)
 [![Tests](https://github.com/littlestjames82-sys/pip-pip/actions/workflows/tests.yml/badge.svg)](https://github.com/littlestjames82-sys/pip-pip/actions/workflows/tests.yml)
 [![Python](https://img.shields.io/pypi/pyversions/on-a-pip)](https://pypi.org/project/on-a-pip/)
@@ -27,6 +25,8 @@ pip install on-a-pip
 ```
 
 (or keep it isolated: `pipx install on-a-pip`. The project site lives at https://littlestjames82-sys.github.io/pip-pip/)
+
+If PIP graded you fairly, or unfairly but accurately, [star the repo](https://github.com/littlestjames82-sys/pip-pip) so other developers can find it.
 
 Then, inside any git repository:
 
@@ -70,6 +70,8 @@ PIP clones the repo into a temp folder, reviews it, and deletes the clone when i
 
 Then it does what any good PIP does: it writes you a **30-day improvement plan**, generated from your three weakest categories, and signs off with the only appeal process that has ever worked: improve the record.
 
+Every formula, weight, and threshold behind these grades is published in the [grading rubric](https://littlestjames82-sys.github.io/pip-pip/rubric.html). If you disagree with a grade, the rubric is where the argument starts.
+
 ## Awards
 
 Grades are the paperwork. Awards are the part people post. PIP reads your habits and hands out titles, each one earned by the record:
@@ -108,14 +110,16 @@ on-a-pip --scan ~/projects        # review the top author of every repo in a fol
 on-a-pip --quarter                # the quarterly ritual: last 90 days, compared to your last review
 on-a-pip --year 2026              # PIP Wrapped: your year in commits, as a shareable edition
 on-a-pip --outdir ./my-review     # write every artifact at once: review, cards, badge, reference, JSON
+on-a-pip --goal 80                # a bar you set for yourself: the review says whether you cleared it, exit code 3 while you are under it
 on-a-pip --fail-below B           # exit code 3 if the grade is worse than B (a CI gate, serious or otherwise)
 on-a-pip --history                # your grade trend across every saved review of this repo
 on-a-pip --coach                  # coaching mode: a four-week drill plan instead of a verdict
 on-a-pip --blame app.py           # a performance review for one file: every commit that touched it
 on-a-pip --org psf                # org board: the top author of a GitHub user's public repos
-on-a-pip --share card.svg         # the 1200x630 share card, sized for social posts
+on-a-pip --share card.svg         # the 1200x630 share card, sized for social posts (name it .png for a PNG)
 on-a-pip --tz Europe/Berlin       # grade in your timezone, not the server's
 on-a-pip --branch main --path src # narrow the record: one branch, one corner of the tree
+on-a-pip --exclude-author "ci-bot" --exclude-path docs  # or leave whole authors, or corners, out entirely
 on-a-pip --persona-file noir.json # bring your own manager: a custom persona pack
 on-a-pip --leaderboard            # review every author in the repo and rank them
 on-a-pip psf/requests               # or skip the local part entirely: any public repo by URL
@@ -134,6 +138,7 @@ on-a-pip --json                   # machine-readable review
 - **PIP Wrapped** (`--year`): the year-in-commits edition, with its own dark Wrapped card: busiest month, top award, your catchphrase. `--wrapped-kit DIR` packages the card with ready-to-post text in two lengths, built from your numbers.
 - **Hall of fame stats:** longest commit message (the novel), shortest (the haiku), and your catchphrase, the word your subjects cannot stop using.
 - Report cards chart your commits per month; `--outdir` writes the full artifact set in one run; `--fail-below` turns a grade into a CI gate.
+- **A goal of your own** (`--goal 80`): the gate, pointed at yourself. Set a score and chase it review over review; the run prints "Goal met" or exactly how short you landed, and exits with the gate code while you are under it. With `--json` the outcome rides along as a `goal` object. `--fail-below` stays as the CI spelling for a grade gate, and the two combine.
 - **History** (`--history`): every review is saved locally, so your grade becomes a trend line with bars, not a one-off verdict.
 - **Coaching mode** (`--coach`): four weeks of drills aimed at your three weakest categories, each with a measurable check.
 - **File reviews** (`--blame`): one file, every commit that ever touched it, formally reviewed.
@@ -142,6 +147,7 @@ on-a-pip --json                   # machine-readable review
 - **Org boards** (`--org`): point PIP at any GitHub user and get one ranked board across their public repos, with an Org MVP. Each repo is cloned in turn, so large repositories take a while; `--org-limit` keeps it quick.
 - **Fair records by default:** bot authors (dependabot and friends) are excluded unless you ask for them with `--include-bots`; Co-authored-by trailers earn shared credit; lockfiles and minified files do not count as churn; squash-merge-heavy histories carry an authorship note saying the grade belongs to whoever pressed the merge button.
 - **Authorship check:** every review now reports how much of the history is actually the reviewed author's: their share of commits, who wrote the rest, and when they arrived relative to the record. When the pattern matches a rebranded fork (a small share, with the bulk of the history written by others before their first commit), the report says so plainly: "Authorship: mostly inherited." The check is descriptive only; it never changes a grade.
+- **Exclusions** (`--exclude-author`, `--exclude-path`): leave whole authors out of the review, or every commit that touches only a path prefix or glob (a vendored tree, a docs folder). Both repeat and take comma-separated values, they reach every mode, and the report counts what was left out. A `.git-blame-ignore-revs` file at the repo root is honored when TODOs are aged, so a mass reformat stops owning the old lines it only swept through.
 - **Boards export:** `--csv` prints leaderboard, scan, and org boards as CSV; `--json` covers every mode.
 - **Pair stats:** the leaderboard now names the pair most in sync, ranked by shared active days.
 - **Persona packs:** six managers built in (Corporate, Startup CTO, Supportive Lead, Passive-Aggressive Middle Manager, Pirate Captain, Noir Detective), and `--persona-file` loads your own from a small JSON pack. Two sample packs live in `personas/`.
@@ -290,13 +296,13 @@ MIT. Built by [Ghost Developer Studio](https://ghostdeveloperstudio.com).
 <!-- pip:start -->
 ## My PIP review
 
-![My PIP grade](pip-badge.svg)
+[![My PIP grade](pip-badge.svg)](https://github.com/littlestjames82-sys/pip-pip)
 
-![Authorship](pip-authorship-badge.svg)
+[![Authorship](pip-authorship-badge.svg)](https://github.com/littlestjames82-sys/pip-pip)
 
-![PIP report card](pip-card.svg)
+[![PIP report card](pip-card.svg)](https://github.com/littlestjames82-sys/pip-pip)
 
-**Grade: C (72/100)** · 38 commits reviewed · Top award: Night Owl · Reviewed 2026-11-26
+**Grade: C (72/100)** · 42 commits reviewed · Top award: Night Owl · Reviewed 2026-11-29
 
 *This section is maintained by [PIP](https://pypi.org/project/on-a-pip/) (`on-a-pip --readme`). The record speaks for itself.*
 <!-- pip:end -->

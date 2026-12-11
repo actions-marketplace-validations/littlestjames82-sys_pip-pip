@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 
-__version__ = "1.4.0"
+__version__ = "1.7.0"
 
 # --------------------------------------------------------------------------
 # git collection (read-only)
@@ -185,7 +185,10 @@ def _is_generated(fname: str) -> bool:
     return base in GENERATED_BASENAMES or base.endswith(GENERATED_SUFFIXES)
 
 
-def collect_numstat(repo: str, shas: set[str], cap: int = 5000,
+NUMSTAT_HARD_CAP = 5000
+
+
+def collect_numstat(repo: str, shas: set[str], cap: int = NUMSTAT_HARD_CAP,
                     branch: str | None = None, path: str | None = None,
                     exclude_generated: bool = True):
     """Return (per-commit stats, per-file totals).
@@ -234,6 +237,44 @@ def collect_numstat(repo: str, shas: set[str], cap: int = 5000,
     return stats, files, paths
 
 
+def numstat_walk_cap(collected: list[Commit], kept: list[Commit],
+                     hard_cap: int = NUMSTAT_HARD_CAP) -> int:
+    """How deep the numstat walk must go to cover the commits being graded.
+
+    `collected` is the list collect_commits returned, in walk order
+    (newest first); `kept` is the filtered subset a review actually
+    grades. collect_numstat only records entries for commits in its
+    sha set, so a walk that reaches the deepest kept commit returns
+    exactly the numbers the full walk returns: everything deeper, and
+    everything outside the kept set, is skipped on read anyway. The
+    cap never exceeds the historical hard cap, so a full-history
+    review weighs exactly what it always weighed. A small slack
+    covers records collect_commits could not parse, which still
+    occupy slots in the walk.
+    """
+    if not kept:
+        return hard_cap
+    positions = {c.sha: i for i, c in enumerate(collected)}
+    deepest = max(positions.get(c.sha, len(collected) - 1) for c in kept)
+    return min(hard_cap, deepest + 1 + 16)
+
+
+def collect_numstat_windowed(repo: str, collected: list[Commit],
+                             kept: list[Commit], **kwargs):
+    """collect_numstat with the walk capped at the graded window.
+
+    Falls back to the full historical walk if the capped walk somehow
+    missed a graded commit, so the numbers can never narrow by
+    accident.
+    """
+    shas = {c.sha for c in kept}
+    cap = numstat_walk_cap(collected, kept)
+    stats, files, paths = collect_numstat(repo, shas, cap=cap, **kwargs)
+    if cap < NUMSTAT_HARD_CAP and any(c.sha not in stats for c in kept):
+        stats, files, paths = collect_numstat(repo, shas, **kwargs)
+    return stats, files, paths
+
+
 MARKER_RE = re.compile(r"\b(TODO|FIXME|HACK|XXX|TEMPORARY|TEMP|WORKAROUND)\b[:\s]?(.*)", re.IGNORECASE)
 TEMP_RE = re.compile(r"\b(temp|temporary|hack|workaround|for now|quick fix)\b", re.IGNORECASE)
 
@@ -259,10 +300,15 @@ def collect_markers(repo: str, cap: int = 300, blame_cap: int = 80) -> list[Mark
                               text=content[:140], born=None))
         if len(markers) >= cap:
             break
-    # Age the oldest-looking markers first: blame a bounded sample.
+    # Age the oldest-looking markers first: blame a bounded sample. When the
+    # repo carries a .git-blame-ignore-revs file, honor it, so mass-reformat
+    # commits stop owning the lines they only swept through.
+    ignore_revs = os.path.join(repo, ".git-blame-ignore-revs")
+    blame_extra = (["--ignore-revs-file", ignore_revs]
+                   if os.path.isfile(ignore_revs) else [])
     for mk in markers[:blame_cap]:
-        bout = _git(repo, ["blame", "-L", f"{mk.line},{mk.line}", "--porcelain",
-                           "--", mk.path], check=False)
+        bout = _git(repo, ["blame", "-L", f"{mk.line},{mk.line}", "--porcelain"]
+                    + blame_extra + ["--", mk.path], check=False)
         dm = re.search(r"^author-time (\d+)$", bout, re.MULTILINE)
         if dm:
             mk.born = datetime.fromtimestamp(int(dm.group(1)), tz=timezone.utc).date()
@@ -335,6 +381,8 @@ class Review:
     awards: list[tuple[str, str]] = field(default_factory=list)
     persona: str = "corporate"
     authorship: "Authorship | None" = None
+    excluded_author_commits: int = 0
+    excluded_path_commits: int = 0
 
     @property
     def overall_score(self) -> float:
@@ -509,15 +557,33 @@ def _run_org(args) -> int:
                 commits = collect_commits(dest, args.max_commits)
                 if not commits:
                     continue
-                stats, file_totals, paths_by_sha = collect_numstat(
-                    dest, {c.sha for c in commits})
+                collected = commits
+                commits, excl_a = filter_excluded_authors(
+                    commits, split_flag_values(getattr(args, "exclude_author", None)))
+                if not commits:
+                    continue
+                stats, file_totals, paths_by_sha = collect_numstat_windowed(
+                    dest, collected, commits)
                 for c in commits:
                     if c.sha in stats:
                         c.added, c.deleted, c.files = stats[c.sha]
                     c.paths = tuple(paths_by_sha.get(c.sha, ()))
+                commits, excl_p = filter_excluded_paths(
+                    commits, split_flag_values(getattr(args, "exclude_path", None)))
+                if not commits:
+                    continue
+                if excl_p:
+                    stats, file_totals, paths_by_sha = collect_numstat_windowed(
+                        dest, collected, commits)
+                    for c in commits:
+                        if c.sha in stats:
+                            c.added, c.deleted, c.files = stats[c.sha]
+                        c.paths = tuple(paths_by_sha.get(c.sha, ()))
                 markers = collect_markers(dest)
                 review = analyze(dest, commits, markers, None, date.today(),
                                  file_totals=file_totals, persona=persona)
+                review.excluded_author_commits = excl_a
+                review.excluded_path_commits = excl_p
                 rows.append((name, review))
             except PipError:
                 continue
@@ -587,6 +653,74 @@ def scope_commits(commits: list[Commit], days: int | None) -> list[Commit]:
     anchor = max(c.when for c in commits)
     cutoff = anchor - timedelta(days=days)
     return [c for c in commits if c.when >= cutoff]
+
+
+def split_flag_values(values) -> list[str]:
+    """Flatten a repeatable comma-friendly flag: each occurrence may carry
+    several comma-separated values."""
+    out: list[str] = []
+    for v in values or []:
+        out.extend(p.strip() for p in str(v).split(",") if p.strip())
+    return out
+
+
+def _author_is_excluded(c: Commit, patterns: list[str]) -> bool:
+    name = (c.author or "").lower()
+    email = (c.email or "").lower()
+    return any(p.lower() in name or p.lower() in email for p in patterns)
+
+
+def filter_excluded_authors(commits: list[Commit],
+                            patterns: list[str]) -> tuple[list[Commit], int]:
+    """Drop commits whose author name or email contains any pattern
+    (case-insensitive, the same matching --author uses). Returns
+    (kept, dropped_count)."""
+    if not patterns:
+        return commits, 0
+    kept = [c for c in commits if not _author_is_excluded(c, patterns)]
+    return kept, len(commits) - len(kept)
+
+
+def _path_is_excluded(path: str, patterns: list[str]) -> bool:
+    import fnmatch
+    path = path.replace(os.sep, "/")
+    for pat in patterns:
+        p = pat.replace(os.sep, "/")
+        if path == p or path.startswith(p.rstrip("/") + "/") \
+                or fnmatch.fnmatch(path, p):
+            return True
+    return False
+
+
+def filter_excluded_paths(commits: list[Commit],
+                          patterns: list[str]) -> tuple[list[Commit], int]:
+    """Drop commits that touched only excluded paths (a path prefix or a
+    glob). A commit with no recorded paths, a merge for instance, is never
+    dropped: the record does not show it living in the excluded area.
+    Returns (kept, dropped_count)."""
+    if not patterns:
+        return commits, 0
+    kept: list[Commit] = []
+    dropped = 0
+    for c in commits:
+        if c.paths and all(_path_is_excluded(p, patterns) for p in c.paths):
+            dropped += 1
+        else:
+            kept.append(c)
+    return kept, dropped
+
+
+def exclusion_note(review: "Review") -> str:
+    """The one-line accounting of what --exclude-author / --exclude-path
+    left out, or an empty string when nothing was excluded."""
+    parts = []
+    if review.excluded_author_commits:
+        parts.append(f"{review.excluded_author_commits} commits excluded "
+                     "by --exclude-author")
+    if review.excluded_path_commits:
+        parts.append(f"{review.excluded_path_commits} commits excluded "
+                     "by --exclude-path")
+    return "; ".join(parts)
 
 
 def analyze(repo: str, commits_in: list[Commit], markers: list[Marker],
@@ -1154,6 +1288,9 @@ def render_terminal(review: Review, previous: dict | None = None) -> str:
         lines.append(f"  Since your last review ({when}): {delta:+.1f} points, {arrow}. "
                      + ("The plan is working." if delta > 0.05 else
                         "The plan has notes." if delta < -0.05 else "Perfectly, suspiciously stable."))
+    note = exclusion_note(review)
+    if note:
+        lines.append(f"  {note[0].upper() + note[1:]}.")
     a = review.authorship
     if a is not None and a.history_commits:
         lines.append("")
@@ -1204,6 +1341,9 @@ def render_markdown(review: Review) -> str:
     out.append(f"**Project reviewed:** {review.repo_name}  ")
     out.append(f"**Review period:** {review.span_start.isoformat()} to {review.span_end.isoformat()}  ")
     out.append(f"**Commits examined:** {review.total_commits}  ")
+    note = exclusion_note(review)
+    if note:
+        out.append(f"**Excluded:** {note[0].upper() + note[1:]}.  ")
     out.append(f"**Review date:** {review.review_date.isoformat()}  ")
     out.append("**Reviewer:** Management (PIP, running locally on the employee's own machine)")
     out.append("")
@@ -1482,6 +1622,431 @@ def render_share_svg(review: Review) -> str:
 """
 
 
+# --------------------------------------------------------------------------
+# the share card as PNG (standard library only, like everything here)
+# --------------------------------------------------------------------------
+#
+# Social platforms render PNG, not SVG, so --share card.png rasterizes the
+# same 1200x630 card with a small built-in rasterizer: glyph outlines are
+# flattened polygons, drawn into a pixel buffer at 3x and box-downsampled
+# for anti-aliasing, then encoded with zlib. The outlines were extracted
+# from the DejaVu fonts (Bitstream Vera license, a public-domain style
+# dedication) and are embedded below as a compressed blob: Serif for the
+# card text, Serif Bold for the grade letter, Sans Mono for the install
+# line. Characters outside the embedded set fall back to "?".
+
+_SHARE_W, _SHARE_H, _SHARE_SS = 1200, 630, 3
+
+_FONT_BLOB = (
+    "c-rl~dB3e)b`|th%2H9J4y?Wbl~$xtKmofV0wI+~E2K;a5M%i4?ls1kYtCn%d#aM+g@hmV&%JA%z4!C1cJ_13-~aya{OGrT<"
+    "5$1`=fC&+-~Zj8{OC7djgs2>!S}xZYd`+IpZxmo;Dhhs-+%fm|MK<!==t^GKYO))_)CBAYW*kSvsJ2n_QM~RxqtAzoZ2t_;C"
+    "nwT>-EIk$7$C*U+ulo9_a_)D`lN_%jMOsY>#^X-qX0>@3r6O^w#h5@%LW+>*+q_Bk%k4kK%9D-#MCe2iXgnHulqbeeiltZkx"
+    "|<**k5%J{hyzb}M*P?djRpcl=4egvI+u-w&&|Tk+My80|IaY%Wbn`PqJaiO)WRo^hP$=tq5(XZ!J`Fu4CTj4jVRd~mOoInPK"
+    "LKf~bI9`p6BKIUofk#F07fU#|kdt!a&##;BzFRmPVc{TrHu6=}F>G7Mr@Asa@luP!(=3JAHs<rmkX}NJ2yWGxRuZQ8C>l_xe"
+    "cJa?g-M5W{$Za3iYGe9?`+BzZcAQ#kpL3}3mRX){o8l<bJF|xM^u^^i{%3I;YYI1X>~k^~H{sP>xDjid*VM{q;jXSb<<|kef"
+    "3KtP`#AUeKBg`F9Z&DP1NJ8Dem|Yp)?%`4AIgviFKNXmy!UlshJ!@oT&~TZ)b(1c%{6T0)n1+L{rb*IBo5~tlXLU;;r02PQC"
+    ">$hYvWxyN6p&j7q36yZD(ghiYmspw7)o-*qMf9645!ky7=O92GQ;q!f-l?RXZ>3i&NaM_9z%wJ!?G%$<jGKGqHW9I~%^A_xU"
+    "^b<~63X4E+0iJ!kVd`P`<xMJ$T1XQ=}#J@3?Wo+OCp8sx&?w{z=XH?4Dh&n(NFzNlq|74Cfh_}tOg7T!}d%rvlQJ9%$&nfF;"
+    "jYgdfA@~BPxB$MuJOkp&CkIoc2vtrOIwYz%jP?|A#g3s2EqT61v4P3G`&$X-~K<V69?)X`*b9uK2$?LSeXuCc+hh&PxoL81)"
+    "^E&67)HbI>KX|NmKR@4hR{dU|kG$?AK57nal7aq>4o~3*iz74GuZ{l@?>%E%_q@N3J_*Br9tp#4fxb5o(^hodKu>tDa4_@hj"
+    "QF`J>VP`ER)U}Ob6xZO$x{39o5cy@C3DY9Hud*@?!n@ck3-nD+O7Hv@PWM=zpz13M9^@3BE0(Tkn*v)>n-QQn5%fpxp7&HCL"
+    "eLaI)`Ldp8D4(XEAjFYX>(UdRno))ob|RKF0m~>%937#^I0ls4>G!@JUbGe`5pdhpE_*?_|Q<rry*Kb(;3PvshEtZs2Po53@"
+    "lw;cw>I=po*;@}W|Vw_xGmlXB!$!%*>wt~Y;EH14?|jwFANZV?7R_VOCpIlje*{GowiG7{HbOI!VudJd|7QVxsIqd?K@qVDe"
+    "R&SwK`R4?(y$D3Q22|lqo;x{(?d<f0R-CtuXhWF1nu-PR{<gosCXSh-19O8_*gT$%_c}&x8TpNzte}iYVKEsbdB73HI3Ta9b"
+    "-8h6azc><zOTs5SN%IJ$uLDd<x=5r8X%MJ<s-&L0bIm_Vq?!25<_h6qYhvl<IRh(`_~V9?>x~4O-0py<7<dPFo0mH1@3?~ce"
+    "mQdAq=--sJJ$2_xea=6KKrtDn=)j<qU{S);3qFmcz^PmcD~QbqUU&tEmgr<YY{Q5*YcJ-UR!wI5>nSc6{+h(F?unGb0SH!`?"
+    "=nWq^ljhYmVyD0OwXg54b(lEGUK5^UB7ZsuQ=0BFGtJA!BT3UPW3`!BOi@GbNqPvzHX$4jJU^7UgS<a#JV}7lRaZnVse$+3L"
+    "JPbhDTM{Nl?zhm!EGD6}a<;cd-X-#p@!PJTa}<fD+m9rnf3ah}2F6$p@Ago2weMYPVuxoi0xpxQ;8LCdu1=bCScR_DfY%j*%"
+    "`mR{NqD=TCtIR_~;K}F=TfXtjpWT>WO(ujJb;}@giCkuxxQ}Qjig52UZK`r^3UddM|%<wFdPl9&7PMoe_aU!rfG-F<jmv(nL"
+    "Tog(-SyDNP-fJ&nFYgw1_V!Y9*==_)ev-F!HX>IYnTgHiEf}03KN)Aaj@E`raUpoNdIOQ+YIm+z(|+UB@udSJPb9tb+@XER@"
+    "Hy@}gY{@UP1{?~CF)HboV6+%3W2$qQuy9k+{z4L>(Q~V^}M_TZNs=iJFC+qi{t9nrI%(f95J$u$w^GdZHyfw9sflj9ay&S#3"
+    "+DA|Ciy>P`s}$cx0KEASp8oxGy)m@n%jQ^mEKURuC+QUp$?uvoM9P&*xY-TT4h->;8ReRnGUfgh)#JtKa9_A;F7ZG$r35y^d"
+    "VJgMCerdH_T+Q$8r4_2mbvQ7rETCsX8dLY5@yZx}(Q>eayh5_L6Ddub(gfTP!|=xbj1yG|m$Ur7@9AbuZj;A-N{A7b2RNFTB"
+    ">E&P4dJByd}lf84ciTnAdzuM1ytYfyH?C23V?Dp_-bPv6?mU%~04`tMrL(kIK&u?u`HQl+k+U^?Q?=yVg)(p?F#T>(z885aC"
+    "z=&*XFjm_%%)+*l9c^^cDd)OV=I7ynQOAx=hbUlF2kNJe8i=gU;3)f^%~9u_7yhoZjPL7=^FciOc!PMwd9!W`hGbU=gSE@$+"
+    "r<6+ucFkD4ok8P-Jl(%&MQrs^#`9U8Gj%)X)sW!hsf#?=Sfv*^-{b0ck&Ss_1nXN^vDLK#rCcGAn<)7?-YMBNiA3X%CsqTM)"
+    "(>AYY*`GaV7rDm)1veH<@S9nME4W-fx{wMvrgBcDkI)TlySlF1GbRd?&UaLqLZk|G~Gd<;Nrov-7?p$w#Iz4GZN*<yme}@vh"
+    "t}0}0xN8hPv0+vikLnyN<w|B!tLibR%d+o4&}zH<k`!G6TS?qGn1!K&!Am1nz=@xs{W&GQXD^v`~^0-*Kg6M#KR7Z~b1SEig"
+    "1n!ycrm8$7Y_Z2{P+B$6eK8N~#YWMFlv*GLMKE-VRWn4M4XkC0X=?*gRHTVQD$3OR2xa4!}H85$~rPRstJK)Ko>A&Ek)7KW;"
+    "vzRiQmumX%gwRF9$T}2DMzM8no>p%k%2Z|5J>O}Rw|39h0=c1QQLM(_cWU?h$Ao_$lyhJA4KK=F{neG^k7KGjbEUdIg*m)LU"
+    "6SM(l+q4ruirE(WFn?8I~8NZ+eZNIYh$Zn&{W4cnHnaEA2gH4_gxgc;<}&uT|^Fwi;K}NpT(3qj*clT6&IVsKDH=XbkA@&0$"
+    "R$brQqh5B|FW&PNNJOEi3hTie`ep@4W8!bDH@+C`-}f8!88ZH@|pjzax677CzLMnlOD^M5gBmpDdU#^_$(p(_RWg_7}bQLGm"
+    "%sKx)IwaCX?hGfdiMUV$4#Q^k*L4HC`pGrVf{I|wc&2FE4Fpg+v?pdI0j%3t27a@Y>9dJxWge{Y*-0CtnigUF7!z{r8;L5+T"
+    "PB<QF7-tm{4{9nEvE%i+CUydbqWDGEqMG&>xPS;8KQe<?TmydGLMN9E-uHj~mh11l;rgfUMDG8U<G<#}wGLEH5)v^S?UcOfG"
+    "BTKLDdgdB(UhTkSj}=yCr6c5bs$NvKhkSGW+15V2-c;T?vP$gOlE&T-;}grDaM~m}56(FwUtWia?!mu9Ti0Y3h=uGSi${WXt"
+    "5s-Vl531^HBJXSt4{HV<wEX|YQv*9dmxpGdiK1gBHL~#wl7_mtJ7OBWZ|Vn!puE9JZAOFW0q+|tU>;h0iu`X28dC5IOXw^Rm"
+    "jnJWFV|I^9oNlbiDQjcgs!;xOdGmTfn?gS_!m8TFdMFVDqHd;}lB!-Dj)U5J5Nxi;4iOS@JgQqi@KbxR0_vtBxgH_2vhnKd!"
+    "lhr+2d(9~QEVeC2C|dwl|(PoKb7Ad;7Oi8N6dNy$!OP3NLP>*gV(?YCTA!)(HE_sGR_Zm(QC!(BYxy_>LlaVg3nlh!^zEL4`"
+    "tIXb0|D-LB&i)>Y9Npk#h?NoC5fh|#e%E`o%0UNFk`MkD7=)Y#E0&S%H018iHvX6D8$UArR$tn-vxe-lv$n*Cmu^VzasnUWg"
+    "gjZuVc=_bkUe~%jk9Z=l;21$o!iYJZ27`WRi!Al(?QtwRi-dr-BI<Rpg3DFE5^OV)$PVY@RVS@T+`zSH>`(_{1`YBH$Gh;xE"
+    "NMwR(uE2!?;k0GY$CL=^6XWR6j|#kC|!{@51U+8%meQEqjN4j$wT{+JWRO9lI;B$o!ryu?Ss>%VL1024ly6C9G?@~W<#ux=8"
+    "FjO8^QlUH8OTIgx7&fZyh~qhd1o-W)AbwvE}GrQ_B=3e)XzCjleErM<=AEa!*J*mvhT5k4PQ)OknZk$(cAsVm}SO7X_l6(<s"
+    "X$2;nlS2osJuv@$50%<)I=>#GK0CYK^UsWOh^H)V(#;^fNLLd&p}gF`jwcY$ZH-D4`NeWYJKMHhAdri;3HbVhTUwLIXYY#3j"
+    "7(2vw5dqhS2lC1O7Jq}bJjDB^CbHSaSZvHX)m7IQ^?c&U!t8#>(FS71047|ExB)2?vMGToViwlgucZn<K`=j}DCK(?@h{@4_"
+    "Zpzz*;m9sMjx@D~+oG1jObY%!u86Rt7%eD^`I7nBC@8k{Y`>ji*Gb3MI_bQ`f7Wpq@9eG?52iXT9?0C($w}7@1_zU<2*N)q&"
+    "+0~Sk!%c%mn!%BLmDY0HU@>@`Eohpy~});r`^UKr4|W;UsH^>-oN(-x12(h+T8>g`lkZ^4kMUSvfv}8&;`S<6dITt%v}eAFb"
+    "^NTUz0n6#Dihl$y4toX}!UY@&O^DW!}-75{kf`72<Z5OniqI?CN1idni8ZP@tJFpWNiVYkPd)K38yU-Fm!0>P9|ZhB=yxJ!7"
+    "umJD24Ncet4jcxXr+Mrw{@#KHq<W6r@}mE?9hI`O({2t7d)7IEI!;U4qe5bw#wgHetw4{lXj)S#0nt_q|>GdPC$s<41_&$^-"
+    "tVE+|$J>tv~)tt15P@jk7o2A^7^NJ1Qw2RLmJSQu{K-!`tlc+6140?Ui!@{(YLa$g@Vhx?n*D5*>Oh>nX7g>C>2HT6N8Zs6`"
+    "Jz0vR!vkatX~ng=mgpfQC4m|wUma~PWKj1gl6K6mStt2z-7*H5E)J5-<$!@m4799I9rG$P`Y3jclJOPK-gzO%w!R$OK8lpqZ"
+    "6i3u%)Q4n(_LL1N$2yBB*~*^oyXQ`4Js{21{pLhNE~rLd#S(o!}axjIEeI|c8-~zU*UXAvVg5S9z-N*oH+IxKmK0Hr||uvje"
+    "@Vv$k4iSxm;rDjz?}=40A;L*PYb3bCt+n{SjCiJsL}9B7bdnC|F_*@h&~1g{gm3Q71+uDrlg&`C$$^_{wJ^V+)@&-V})jDLh"
+    "SfMVSK`MxOKi&DL@>u-JOvqTmg@UVq29^nDIk5AvyCX6wjnliRzF^<qvpvPnI8{d8S6^HL)buq8Pz7k5GDGcJXdzD~KHSCU;"
+    "Fgx4qT!FvtlSRYH&u$x)iibpCQcI<W!X{hHEnTGl>fA;%#csluYPy{}tfaSX1!(KU)kL7SX8zhX?8h!KQoky52+z(s`xRA9%"
+    "2vD5C45~GSTT*Kc_NYC8)+-JNoqFdG50o?@*v52BGQ()dXy~mp&AO8a^Iqm))sbvEiu=vvy6i1lR~`mgSar<0LPzM96xIA`n"
+    ">@x2OAA9du1+5v16yt2G*#R=k<Hk2Q}u;_t4j-X4=)Mn{waj?5H6ZqAm|Qi4hYTd)KO=KpJiXQ*8GL%L0wLtLpi$c>LFI0yH"
+    "@c0-fr;2Ec2d_mCHRvnnW%P50e>idB}MljD6Olz`S(=6vo>;M7lM(^FdtJa8FLp;;#>jIzADrpmjw$L1!R&48ai{d~Fg`cg-"
+    "hP+EA<C<ZUJ?7&Ib}8+PFf{2dY}pi-q^ca_)zC0K+TYG1$MMzW~)aLEzJ^pSm;D8!>FHzVU-ETp_&KPGLJTwxfaxujtI(<M6"
+    "dRYJg+*A^=``$F1~Vx3^<mF95nzHD)HY?X0I*g1jp)-b$Eyn)tng_7V>RPkHfOo^)ugs&1PX_?g3hSAa_BFt0)>XoBc77zq@"
+    "E#LWxG&#mRu5@3ba8kTo@qZYWG)0V8R!K}`Sj=3yf1j9cQv~OcP-b_{GJ7oklp>Z8{v^%yh;j6TZbm3c1S&jy#q&b)lJZ(TN"
+    "q`3MDniBelwqBWS8+NtHf5g&HiV?)&wu4wEjhT4;Zv0R7y`81$2+)>TW}xm<?iDa+{Yuhk3-5DES+K(?fQf96muW9;6C2Lec"
+    "auBT(0~0j-4rGr>BtYLQn3xGg)T5KT`DccP-N$*A0-z&{ofGn@#J^WOk1&oaPii0wp&D&l%O-lY>Gh-aBf&;~BEMKrq$n+xW"
+    "R-f8nbg`x6%Oz@?vI>1SB_5te@W(j&Tg?Q6Bu-x1`Z?~{^Aj$Sn^eGN<B?o#48T4Lr0+S0GE^dl_&3`;-b(*M_AXX&*a7+pK"
+    "uaNOX<?Yb{I+n?S04zVxYzjKpy{J|W<fAi%S3Io7Kcv0-gJjqvu_W6=;R+p5*h@RM~-371MK40R{{@b5EG+P~Z9`k!lJ+4Vu"
+    "DqF$=j@vwDC@juje1vqJ4St4mDqI1&v}t!MM7I<tTOe)9+-%)5WS4(`&@w(kj$pfgSB5OU?q(&+kOc`V{#GM%dwKB8rHOa!%"
+    "4rA*L#5Hsv78CYd)R7qDHhpr*ZWLYVs<UrH1;L$VRFZ-VvXU(%T+;e@GB}<K(S<!S$T9xb|@exY9jjx9kRP4#$}l==G=a%Z?"
+    "KjQ&vTf0-`s{lV$-qv-P_fsTb^wlsm>rhMaP|^uZ&4pY^76y0#RtD?OzrIs3j`|fG11hpdc$f9B$~gf{TX6QbaLkxzm_?Vh$"
+    "uKW3pUP3>B5+(`L*Zl;N)K_fES}V1FqbeC3oIWg?T7cb?%^(=u-;TS@$_W<=gF;7V34b_o{;Gkwlo9;B07B{3Yi<kMp~bz(+"
+    "BJZHX9ZQWuk_ocy%1=Wt9=SWe+^UceQ><RfEp)2(;OeyrRhFc^HW@Twdh=h;|jFm8RE7`w@5IWm3mEmcOoxGLzTp<`MbL{9s"
+    "vTbBY)e@6mbP(FO^zL(Fn}R0i5ewT*Dm|+rrx9d1vpnEZP8odX^n|@UD`wq2t1TzXgoEi#>9fp`dTsP@0-7yc87uTsf_Rx3W"
+    "0HdbQ=<1^0uR}D@3a8cAjolv7=%3CSZ2wHhZ@Z(KT^4=p%q?CKB#8+BI*r6H#<FUj?!w*VtlOY8~(^5V|{sy-_D?}b$B$)N0"
+    "Ei6&_kw32jokB$gZ221(vl;ojq+M%yA!Cd(vo;>B@;XG~+|sYlfNPqgwa@Ka;5vvB_07$%SWZ&nx>-<{b1kdoy#ThevUWZ=N"
+    "kMb3^q-#NVaY;QMR)V~$(F6+@j4CUGiRWY8Kdj~h&hP1hnJsibM;sHBUWy)Fg=VRRXk$!tzW@&uh`Zl(l_b&LR80Zwb<(kEG"
+    "&>WwVmCyGeQ$eC}&(jbpBL5X`%VU?$vY0?p;Qx1%7@gX!@RKQ7{6H2mKbS?4(9c3>a>U<<b<w6#y(3awpu8Kfoj>U>k4`kS7"
+    "U6mA;NM%1Q_)eA#1M8;bAs29vhJj`b+F6hmC_+kFGCZrW${&b3rQGL+Sd?_%t2?nl$hgZJVXSHS*)2ER=1{m|lRk7_!8=%vD"
+    "nIgFHS(pu90f8^iktV$q}SkW6njwOy7;8Ngf02FA$%V(vX2>vBbcHk%|y|LNyqjR3Du#Kt}WPG_XWj&y3gXa+B^eAd6TeHDH"
+    "9s1cxd~WO;G(Sab5Z$f;Xf&`I}+(vo<Z}`NDl%#!cBSrofvq8p-ixI~Yf?K&pl$y&9sbYVl8GR1<)Q`5Mn)Ms5Bc^FkuBZ1P"
+    "ZIXj4{8<l-vK1{O@Ery&F&w6le-pm!t6(rvHcMrPF6TppadEkN?HYNJ*a;*4%0cQXaM{_B<cY<3q}^;wp8lE1rQaZJdt&k{p"
+    "VnjaUX_+o%B8k$^cs>`SJ>V%oc&Y7$tc<N2(toH=e^xoEw`K3q4u0RiQ1_~!O$%s*nGk_{&NoYCKJt5Xt8iR7T-}YQCU0g2x"
+    "XK?eomNmt7228=RgNl8ms}5u!ZEP8jbD)kJC?mOhjG|$1AiRH0qeh4}lZ1P|X0QXui#0_YGDV-}>1Y9V04c83tk?O*!)2Hfi"
+    "zPK8+iz&lv^aJjPPbT~Y<WpQ8Jah^#CO!lz+ZikfumNrK>=PI$(rpfY|%MK&Z`7&GBD-%h!-tqMK!x~;zPk4p5MQUC;n3!G4"
+    "u1G`=0$Lkqjr99JzoqEYB}&rCf7=SBPm2q4Wh2=^^_&Ny(=_Ulv^&enmLxYf%m%WC+XBCFqGv)h(p-?^!(Jn(5N7^R9EjM@S"
+    "E1lAwIy>Lt?*c8Wb^QCTi*3+J6_DrJU%RHFz?y*88fG3@&L<VMm2s3e*;K7(I1GjKV3{(vO&Mg{y4GO8>KhWUv<A;CPQ>qog"
+    "M8b{Z#xPqgRDEkyqRju4tNNeP~6+o@5{ySO$88MOXI-Lbw1W23}9AuIoz?ri7Q#vqQv}p*E?WUt0Ay+acNXESob~|{F{#v|8"
+    "BVv0+b~?86aW1>u8ax_C^WDCk;jt<v+7O5-SfSd*rZ`er3KGyXeS0COC;aBcEyLrEpUFdX^7Rk*>i)w`Ge7r^<5ng+C-fyh$"
+    "sQ5<9q|*O1zhH`xNO<uxzD}?4kEVqy3*hhQnq>9jK?-{V?*f37jG&9ufbNbLlo2l@gqrIxzQ^%!>f!-1eu8g?8!%7?u<SY=K"
+    "t;?x9%RpXuhMh%!Y3fd)eYaclp$lM4^2S9n&$O%Y^o8$})T)&gs#!1kLlk*w%7WL<?=ZxrJL9I_5vE$6WB}d|uYS{#e$M|D7"
+    "yr?VozKkPL!&_I}o~zLeGXjxQw>TVk)9T$#sP=gXy4BzEi1_UGmM?;m8YM*jn2%`ekZc#YAWfB^COe?+FG)W4uHIMYIYzA-H"
+    "&J&|cqloZnv3RHElC~1QT5_~;8rv59=lc!x-QxGYWe1~LO<qM|eiKR-CYS3_-M;z-7jPDTBs?(Vkym<S%w#BsI&ojq;)cxkT"
+    "&~ur&e%A_s&{IzfkL_^@Re$SbDJb=f$vB{U2^f?hcfcABO9U_O70`f;bscnC72NVAC)Rd>@tCm%8VEt`YIL6jw0gg9mc$~Ml"
+    "70gXEKH***s)xZ(FC-a+IvQ$31~YczA+@qvgI=4MU_bRA`aDU=jz$%_Os4w@i!iRr#1c^P!-z69-Xh%I0MZDP+;ubN2mR{cN"
+    "3Rq{nWE>w)MG}#>4*WosifWn)VeAD0Y4Zed4S``!jv|n-QNj?XRS;pYoi4zdHp12_yeo4`kiImp%~S`XPs>dg6Z{G&-w8+z("
+    "oCKQe620(F2rSn>&wN6hwqXv>G<H=w(HSaJ^x#e#oCKE{WneaJT-5^!j~Rwx-*?njro9j=Aj^rKeZJ0{tc`QEXWs_&g9jpV#"
+    "fxe$mj$cojE2KOf0__*+f9}=N!f-zixnOK*L_jo>0-r@&<1DdVt-3{*B-+n02HT`j4ed#KhIj8cWt@+-u+ub7C@!RdDK&ak;"
+    "-$!CsjnGDYymySvH#K>om3{k1yU_o`BhYaCaWC&xAJ=;8RD+g;KOlBKPwIbs_)7Qu`6u<|ZQ`A|`8@*$R&yjp@e~%Wx1K$4?"
+    ")IsteP$|l?8q;b@}qgr#s1VO7OHxT@^WJ$<W%j(gld5^1^g^}cS8H~3jdu4Lykx%IXO2<VO8^6`z~sF?-&~R<K`gDx5`k+nB"
+    "RNWzR_zJF{^y)**E)R9Ozwu$mL=g%~U0Jv^1qZ+dgYsroa0T=c983S%+rgzFBk!gy_n#H1K6Jfg+Gpkc<VnKW6nj!dR1~73f"
+    "dq#;OtP0-wlM#NSxt1|OHr!+<xL?MZ{EmUvCivZau9mk(D9!6dVUPl(fctz0`=xpuU2H6Mgox%wZ%%9VnZtKTPSb?^!;8{aL"
+    "3p*UhAMk|Fu+ror`7KQWX!Z`zGJ!0@Xu$~?nUxDT_m-vGWKa_8%N@h_S#=avmQ~v;svEb;IqHx|_Y(L7QOY~A9%_G2!brWeC"
+    "qXFas?Mm?#wZrDf0s}-{n-gN3r83dDW2=C%8x%=}3OOu#WmztNhLE6vuW@tH?ym5P{k;bRo9j&^og>|_61BO<^3)>2UD=VxO"
+    "1V<MPQcZYgQYCf9gk+VEi0INm7=35>B7p<)OvI@UB7E~B#BMH33(ssXP4KM6lx6LNu|LuJm*U`dS?0^`<bGvb@O_!=$>rDFu"
+    "oanygg$vEB#clNk&VkYhRMahy^``ekNN=e73JM+NptJeB#UIm_Ck~rw>s|ItDK^c+6^qQWxV<_F`P5gV_Ge4gaUF$^7szz?t"
+    "&5_4{Si=NtO{2>SgB`u+TmgoGf$#o}I;=hj07xgfNF=#?3{Ru5$tj&%vJ@+N3tFN#ZVALb`znw2@<GL$j#$;yDFX7L8;Q_sA"
+    "L@Ed(p!;Gbsr;VFR@sX8tXXnEi&M$<5Ke0jqF8lxdP)MUE3eGS?w1qcpS~?*j)Ga6zkSe9P;lIoCj-0HoCHmxGy(VfNx*((E"
+    "F$i@fnm2?R?i)BMxIyHWD7On?T0^0)#ew`u21EP8h|FjEyEW=47Fqm-1~TI>BLFxvN-3LXsEGB+^vR@{T7u(T7&w`<)dFWKW"
+    "%nCIz}%wjB?`6?kU1i^Ii%Xao`F_#<7ixtAU#p^%RLhz`o&OfvbPUUGtmRdqEgp@G+`$S;O4UgF~q=~CIAOQu^j`Jx9r0mKg"
+    ";$_;%?eEDWOPSOT3@Cdvbgg{i4rcIE;XK0asM0zF|5^mXh@MA5NktR#v)zB>==EiH11Pln9nX_BB#&6=-^*28+dHwTn#96yk"
+    "FcJ@&fL{;S@|2*D0vBg)MSHOwtWQ!@N11y?c@))kQ4OAY94WoLKx8na3$aHNd)vpdFF5n&=6NhD`Z$-Bqfkh<rhRUzdfn_a$"
+    "q#DtEET`%z#_7Tg-L9~?;JFyO8%?yU#5s4uM6aWkBOzvUgtrHYmX%QWX?&I7;t&`z2_on8;Q`8ORJOp@5$``_6$OKDUUiHf3"
+    "nW*PmP#bzymw@m(w@1+<?vlYHGn=6*4Ue%~f<Z|EQ*O18$v6okmv%rT)kK&8AbE;FhdY9g2#G}A{^hY9LTRhCdX0Uvv9fG6l"
+    "`$&A>%Lg+A-acTGC6B3;1QH35F`=+j^%MfM1iOXYUM1-$VlI?f+vY+3L%|&n#4CekLrL^dNmb@;$4xkI21x^IY^_PbY6%}Gh"
+    "Dp7Y13R-+59qKVm!=NV5==#oReak%FWlboO#&XCE-FSQ;u`Ks7N9*Bu4+>X#owsrFxlew8!>U-r9z^M_*{{$gNn?Tl-qI+W6"
+    "GFuE<h9_4IJW0zW&_9s>s0zQ|xT!eRcyhvlxs6t0IAd%U&He!J3pN8f5|zjajo28Uk-6W~TLsSn9m%VFaR$;N=fGQ0qaP<vF"
+    "`ZhIO-GE9ejKgcpD8j&dXQ5lhF#Y!Fkx5HG*y+Zwi?8D7CHCDx^mi&-j(x=|_=}|9w^sY~@ed=|qp>z&<tHTQ_nFhgxwry&N"
+    "LkLpC=>dw&z);&o^;yhi5O{F8e+LWXb}<*w(Veri)V#;7;!%|}i5;!(yV3;w1o5o>FJH!n*B)%P*x1s7c<Tn?nLqVxS$o=_d"
+    "e^lw!XmF5s)9VT09&9he3bOwF*AQ@?;U;3XTZ7suhHj_W4w3t*&r_?MXgSVT33!nAY{4~4Snu!Z5va><6*}JIKm8ZQ&n!z3^"
+    "s;u5UW;F$u5?d)Z*%o_(1javy%4bo_$lrPS(SL#YOwy9tWhah=aCnt&tj3i>Q*It=$X_)0qNY1VGfRmX#HT^WHYf7T0*h#c%"
+    "O414v{W0z`D~t)1UHm&~v9sb@n_z><E3=u5LitQ8U(+IuJ6pdD{rVB{KB!q$}=@V`HpUymhImz`8A9qAy)p*@UW&v=9Cd*^!"
+    "1%6sS2b+Wv)X=a-g7JS$7-f<66`qaD28gDzYY9zwU5F-HzD7Jm}c3%IFXLMVHWw{Vr<ti|#gy=KETR%F6)dOGrqjP7GzR@fB"
+    "Mo8T-y^`NLH%zb9x6U1<P3nhVRy~;`lz$=qO6*99p==sEA67@Q<@b(}77A&hgGZ~5??3tq03na}Y5)(^|4<F!Q6(TCFaFY(C"
+    "3{M&byI2>9)ds~9ZgA)Orc}TkX0)#bmF7KWdF~vD|7UCyqWGV*?`!m2Bp2c3>H!w^a0cB1(7{Ir-|G(`Nv<DNn!890GZVz8%"
+    "b}?=Xa7l{GWXJaGsk{Lw3EK(VfOdnTK(c^)>$upZ-td(@PBN0nl$17BpaN`@U35?bf}z71KpzPdvj^R%9h2&%S>zB^V=>Ad9"
+    "MI)NK0=lShj4R<tL@h?~48pw2r;LbI`=YIDuhLKH`R>!kZ@Z)H{XYFCy+Ov$*3@e=#m@`7+Mz8Hk;Vf`N}0aVRBQRo)&yOhU"
+    "uLtF&gBQvymgCuU|@xB@RFsoZZ$Rj#*E-&^>PC|%}0v>|^H^TDDW7C1;Bac|_&$clCCY^U$`EpS*Q0{391?X78O>IV=xfLP?"
+    "8gRW^uk>crFju}hB#YQS5aa>EafYgFX$J&7)kngZj*-G0YpJG-BeV_6+$#?=c-2y-fC*miDLE&Gx8au`+&qWdK%9XTFb71NS"
+    "l%hLMW(0*#Ez2i8Z$nc$Al{7*ru2+SiDW16e?+2oV<cS6XVve1a+otn5Z<i%Hc2_N}Sl!!z>NJH#3uOg3Yk{Z_LubJP(V&Wd"
+    "`c-A@mi-cE_wB-5H#CMCT*1<@DEG6(QMR<%TcZU0Yw|xDl4Zf$uhZM!(>;h_ADVTvoX)7hxn@&|bU5sI&gGgQjgygOC7(^54"
+    "~QC9@Z}k*j5gl0cB(g<K7zg0hYGkx1p}MO>410e=_0#`mY;hQY|~D8tH@#(R|!g7It-N(@t|m}y>=2Tn>h1e_Q_&sWEZB+9U"
+    "=K?1o>e@B5U1unu7EF{)~+!Jq~jo_vFXYo=2w$`~L?7Bwm;IP%wz+_@IUfL~Z&YX8eAyf+@nGl9%Fl4zo@j`tMhnB%w+-U7C"
+    "n3#I4+^AD-p$2uj72!~XX2~+euMJ8!cgN_RN@@Tuc6h!}(itS4%+wAt*Q3Ko04xk6GaS6>F6qsV1yP&}xGlvOY4J)`&-u33T"
+    "$iS!9){50CN^CMgAb}VIbfSHYF_sUX}#6Zt2fUWbbn=cl1p1;?RcB_ylaNPH?DW3ebNE!l-pk6ZCPHtNPc9FXWwCl(a+#}90"
+    "ByLcy%5-Nj)4rJBK{6zw#v;un-l43CVArbhTA)iIf5PSO{P^(UNhJlfxF|3RG4!+x5N(ZXgqi2Ods?XK~_;5*|ji137;j*uV"
+    "gQJ7P!_CAc`o<t2s1#stPQmNOtCgzLaQIW{4gRsakYqr*yw17d~58Kvd-6!JV{N6b`v@a!2Az%#@I(C*72?T3MO)JwyV{%zn"
+    "&d3oXJIWH|lthZ<+ixba$q0e=75Y8%E3qze~Fj7E7o9lL(4Ru|#oB;*JE83f^{`tD>`+e~cJV(3*&o`j1>b!{XGlIFoIO`q$"
+    "a@_eHN_ymc7eQQcF|=mfMH3grVv4(Bk;QfIM(|4g=%Hui81IV1sElMzIktsIRvbzbX+hPbT*%oDAeaq^u-;ow#QAxv{)$?FP"
+    "N!QL#w?vMkF*;+R<Z;9*9%QtLI)MCEzk{S60xlnaO3MueqXHrerqs^ZDj_yTsn5y)(mWG8QTK0oervDY^(e{Y^wye<*v%bs1"
+    "G0;2!5Z*=b{2gDK)m$b`VfmB0AY|N};L@`JN!o7%Za&nqKjgC=%;}Pc-MJ@J$S>)Mn>K7vIrGS-&DVNc3ESk8!<b!9TX;v~H"
+    "I-!=oc_F0aM%!q=BKj{A4u=<E9pe{bm`cI)|-$g%>XpEuB<A|+f@HG6H>I~U%aUyUZ0XyaY*4+}t7KCR?62`oB@>XI@?28pZ"
+    "+ca$7T5)=1SaYIb%dw`UW6>Hc^^P658h?d=wl6RCMN1UwKQFsWx72DU!nx5@s$eFicIzUg)ww^ZIqj{6{^!3n@e}-6}WhJl7"
+    "pejd|G4LYdf)f;Aee>!FMCeti20<_P6v`{uXkg5;N-H_!0p9K8zW>_K5JPt4fW;!^4#BWcTjW(4#2EmVKTHp4#Mu&#Av#j7H"
+    "?oO@-3xKLDPI)!LWP3?p8lg5>=x<<lkKu&;E{|IR0sJ`iW{p4Nv;Bjg@;XuV6ZS5AlLwOYBf0kpVWFoO+Iws7iE1_8pY&9x)"
+    "<}&+PswEL!me4CaCt+FXXg8vYci(dL{&i-s51Nj*Di$5Xb(Q#jz+Clg#}3lgvDFY)p^&DfITr=<TiDBUz6fRflT3dO>g|R15"
+    "NwARt!9E-Jy5a>nooqhy5~R|vgLz>mMdV-R61(r;eKtk+W^4qA%w@(|OsgMW~fDr3j*O1w40YifkHc=~2h!WEJx%H1SIC_*+"
+    "|x*;qP;QoCHVW`eyr++)X=OET+x`k1;F`{*g5F<rPML`-!h!qq;w31uPv<%p-t_Zono%?=k-$P<9vEO)<-0ttSJgfP+d7#Iw"
+    "lwnl}ik#!i-PdB0Rlb+y1_J%2(f=$&Oi*3Dho6Xt)ExuH#Pq{^OafpO^;$kQ{YI4-<eIwkp$#(1FahIkT#UQ#K!$mUR`-ou`"
+    "2Q;|d<_d<h+C?KXXLOg{0a+CuZ%7H4hug@T=?)C;ZSMeg@_S8(NeKklP&zHap89qy?R{u6&9YMe%*^Z`oce!Z9JM^FWZNK>%"
+    "(!Qypcv#%p&Hu<Celq^>Ir8R=DX($juhhhV-GD-jHh~GJT+4O{>b22ZX7}vw8wg{eTQ`dyrXFZTzD{=;6IZ!i35V6&IO+R`^"
+    "jZT#iOi$_kZ&k)JeMg1de^M*sIiU2j43?8`zVTr5wYE%HCVn?xwBi&ZGS0%vSraU<{X-n+s__S*ya>S5*KQY7cSzje~pQBqW"
+    "0ytIVq-f%=&8oVXRmK35J$FptZ@yB10$H%X~No9YkALQp>b*CV|8Ml77M`kh{0o@=!A?fY759USUyp?0cLRRA7nZRtxf|+Xf"
+    "NZi~7hc0+pa4tn1!xOu!IkaJ*P{cJHmkJt%xxtwD42zjp*b8<fh0ka6CXCeg&gh0}jp}GQ0B|Y%5FvCb)0j~KcP#_dZJzW9w"
+    "cqn2^5xrfz?-N7_uEdPrs1-4o~y?-QHW{Vk({p(Gv{UB?A(K1-#a?%HMZ>3@3*!>e^4!XDu#mYyX8_$+g|jNdpP0vG-T%>xd"
+    "2#4hZKnzCb_gb|3>`z>V-v2a!KEr<nlA*T-7!rPhLNpCtoSI+zPs#PF)3TFa%9fF6@=p-8=pI5L7BzN$?zw&b^Mjxc~g$PLB"
+    "Vh${fFt;y+9A<(AW0!JaHMeoFDOGE$1KL5g2NiZ4Nm??H<1L5godiZ3q3_w?OK@xS$u0&1+Xn?s4>ZZ>t6DE1JNTtnhDDIxS"
+    "z0pFk&q19MqdVBYx+2QXBW5xGpbv;)^0M9o=0WzIS7><JHR=@5{4E~yOXK-_l;O6Z2Ih7e7!;57pk*fN5WGL8Q7z%oDb9%uN"
+    "tpha@nUm?}9G~2r)7_lItL*+sadD4ZX=T^_4Hx%_F7Ez?i<`C%eX>gUjjp5Ni>Ck}(1S>l0MBT?f)Ykdm~NX&iF4fDCy%FTR"
+    "qz_C({kS5=N;Gfs^YS$+dlB({Nzi^?Kk5jei5+p#~83e^)XaR>HE>VOs}N3&MyMGe$Id{LwD<}0}?xeH0%4VtuGa-;GyF>>;"
+    "LmdahF_xxzh8eo?eWogJ(zIg9Y```Gxb~7tVwK7@Y^d9WLFD32Iw4kNU0cGC3RW*mm^RC3hV0SEj3q?UV6mbXS%;ida=YlRM"
+    "Q%od`p_UE-uD`=g}c>Saj35|2ll&-T9uRdG0*BUWh@{h&g)L&l952_L+Cm9ga9o8Nh44)h0<bic(I5J689FB4yqm(3ICO<|R"
+    "D72B-_1KiJ{lM(=nL~-bw?7`!CdKp+rypYTl!h_J4I{MABtIGp)nhFE5`b53C4T9rG4o{a2wxcj&xhZPHYAv5zC_7B{;EN12"
+    "2m=mjUXOWtuwx-w9W!GKt$zU}<>XU((dEQ<u#lk9$IYD!nCdAMtC^O8T)jQ&t>c2aZqfjO8m+QnOid3a_PxAz=eD2);BL?cy"
+    "dC5T!3<Lw@-<ZWMJoF8LVQwYP^nGnsgqbM`O0vO1a_m2ouD32<aP^*<HT~B2t6;N1Opx9xQArUOM-$5j-T`~uj@piQ3O%dL;"
+    "xV`Fizcs?|<<Cstrmjt!qD3$YUPZqhqd&G~PQF&!VzPH7NG3_QZDK@*<E+SuiYfC|<+&Rd=H#2lP=TvT|cwJK<BjVsTcY#JX"
+    "s31M#i`^hY)99umP-aA&zvh$JWR%z{dD7u{pu#BzZ?bs{|W_iZ7XtrT9wWlLFxB$IENN-MWm`l`XzBSO@j_z-s>JM6}l_<r|"
+    "Gi`OjCOOVF?Mo&bbzID9#m$!s{LETS4BGs_4#=tE5^$OTZpaQVsq;Och<cQ*@K|qUFbXWCelHPm;G$H+wJcqU&;QnY{))EgX"
+    "Iu_fNyzC@gqw>6=9%`|I--q(ebtjUA_EcOe?!?qco|PwVx%@az22`fY)w9AN@!phfSf1I0hQpMCOqd9=`o%6o+iaBOt&Iuuc"
+    ">K#p;z6Hp$cE{X4*mXPJeqguR(<Q}OYj$)WRi<lh|9h=ksdq<1#5~udsp<W{v+tVDP(JNZvX0$_1I$~Z5%FLTBTYFWKe@@%W"
+    "s|gqglp#&%Ow1e0>);X_ti^(#1qka@V*B%W(U6Sw>sI`e@oKdv0$X`%?4Yf&gh|tA`)>0&uDR_463SLUKp08S+#F%lZf&<Pl"
+    "xSN78!lS$)+O+>H=LG@6J)Mv#lxQRUDbTLuyqA_Pz-!m=f@Ke4s_Y)jM)jqCGre-@MotL)W%uHi04`q@)@>)3Y88n~#|l8gR"
+    "(U*0_{<{UUjUjIQ{MV6;ltT+5R7O}`^0tu@y?S6>X!qH#>0KopSXvz`7EYU84Pb1c$I`HeOaJ<T<W<^FsCqIG_gop(E##bkK"
+    "NqR#DWGsL%=<hyo$Nt}kw(!8<v|GN)H7GVG1CbS>J(a#s$E>&gg1&d8c-K&;a_#wS7ZsdB80({R$7aOw_aAb>10F5W{35_p_"
+    "LSs|kyvL<EU$8;=5&Pq$uL?=OU3@E0C4VJDz~#*TvN{U`PvwlYs#wwfme=*fg-jl6@v8X<mCkPQ<$MC7&MeNE#pRETN?IRh~"
+    "7P>+-k+2dmh^ghhW_K@ZYMUES@<`063N;rBIwPNN2#<W}kP=EBRa$z>hh~aW8>^!c-?b7uh?Dz^f+CVAUscBSQF)u*$M2QXD"
+    "7at=HYJEc7fMu$v&%=BHj$UDvrohp!boV6>BT9YS!(tF#GUwr=L3!Sh0O%hf!5-7CP8+^94x>5yOr+P;2m)aG4DW~z35c>rC"
+    "X60@Mp%K8oSlBE6$2Zg?0Z+%icr_FMoF9d14SGAER1yUcVkN;!1PWo{Rn^WBN#dy*0ewXQ^q;?nZqnO(iH$z^5xj$XOa$P6?"
+    "-&fETjOgn$6f~B+kmfMjTj%jLbolT;_>wT-O4y*FtK7~`K6Vn#5=`8$`N|l=7&1x8a1AN10(jdwd(EW}j;`N~LA105xJcR><"
+    "SS{*`dKz@CGhC9#jy9;*5jgPw{GgF;QKm4c#e)1p06Xv3oItz9R-6pd^)=<8KvO7P7vFc?vxE(8;fCgq!Goith<1AuW01dji"
+    "Z97yU1jWN2eR7k8w<dD(0={2t*G6&1ID0K|`R<8g)VGd80d%$cAfs$u7|<bVS4^yf7nQHYlPufxE100ppI95G|K@A~Zlm6%H"
+    "{GTM#UZPs5FPbVRoCEo;MlMKZq_iq`Ji#1=3Lu?vh&Yy_hgd%<kPb}&n^Becn-uq+>Dk!sG>RGvMzPn-~|Z#<HhLEN)ZI4SN"
+    "VHjc|1_~<xQ_%~mIyb#xA8A>+r9QyXEhy4~<1ZKu|*hGWH1g!O~`Flj#W-%woFe5!f;g3#nZIPGOTV1uwH=Lac1I2vMD+9Dn"
+    "K?swVW)ELBsO99F2;iBf(njFVwq7u}wkyjCBe!jsH9bjZZuw1NYFAy#aZR7|m`4rFA2uJMsUTO5<79M;6&617?J!ZU0R(w^w"
+    "O2uioTM->EDV!}fjQqz5<t=Kru5765d@jvF>GZk0_8G$9Bvy0O*pYs#FduZc2Q;Yci1)r3fvGtA+NwuNA!IBT?Yo=AF9K2p3"
+    "@bce4ek0a4c!3;N;@pmj`w`JZ8>!vL)sEC5q2Z7XlQBC9$nD03cs)o^OOlw@0y_w!Zo3i~{nH&L8UG>#I#ty<sUsE2JAX;^p"
+    "t`_DyMfDk3ZtS9Vm|i&0=!=L@7)m^K7RPO5xJL9BSSM8V$raKhmCmnTe$v2GZKs9^ZcYTfKGrBc!7tV2YHQ;9{1S}a(_Vy#M"
+    "1V^Kc2@t8TNus6VwZi^1J(S)%-P%~0Q&Dg|3YU#o{*vc;^VD9X|2U>YSf6f^?qT5WvRR<Pmtvsy9hi-b-qE;Rep0}XE9S#w?"
+    "{{uJ|zw+hU{)s&pT-xe`8)^ICkR)k?1Lt`S?jh}@(6QRY0ZNcNs@OEThgCptDp<4M^P$1{XnbW$c|;7RK#PC{B?629XbY$Vd"
+    "bUgwtiGr@rBFszq1=imMEsr*n3u=?k!214`%uy+(aR_Y9g#!8_&EB?<OSZY{*HJ&eIJ-!dd{7~Yr=m32kVc1`!{~|AOG@i{g"
+    "?;pcYpGu-*g)MYd`+IpZq#quz&ec@nG#(JJAf$AFMem!Nc3Ug$6wLfHUNYGOJN8Z=G}_*SvLK0H+r_K!I$<*`C^TYpYCCS<k"
+    "kQIT`xWVUm_*J8ye*#vrWgtn9Zc>0fzBbu|#^TWfFoN)Q}3wk5X{YB{uRwN^w8%|yG^%_=2SYsr;3=~nuKDe_iWl{n<)C`Jr"
+    "kvGfHdE?MOjERqFSLOnk*+DZ**A*`!0wnZI8v1LOu%@<N918`wkZUD>!R;i~W{8doQh)J~?BnWf37}}7*RPGL;(c22c;C^Uu"
+    "3jtqAXD7LF7+4gR*96<Y6=(rUxX_xI1!1L!2+yvW*6xu8h}W_hGX!l@lZkt6ajg*V<Tg*$+lW4xD*9e;oHZe=FOY0sH#FpwZ"
+    "ny#X2aF&5q&VF3Yl~VajA7fy&t%zP$mp3ss0m?K*)&348`F-m1x!M76|_G+iB|W4RXwE6lb40gnsFg?=m}D&OPf4kPv<;&*_"
+    "2zL0s-(lgbx~0Nv7#hb3N>=TBT(Ogcd@!0O~mXH{G-VM3~>*gt0I?>cCX2E~@6%bcd`WGejE{I>MP^Y@aETK>XEbHSY*yiWm"
+    "q{s@Kszo<g}108mk^hBRwQ4!`DxsgGLhw%4#?DS)nDRQyeF$9*knw|?CPTtG;v)C5p%B{8ObRcV|ng@6OVq?26%q@?+ux305"
+    "Xal_>wt7Xd&gzT}bR#F@Tdd+g(ky_R!reMMlOK0S6$DcUL%CG{bGhmR{U%MAJSI<hK5Ni1LDx;5!*M7ORB4~_L>Y~c3->5}Z"
+    "i-=dMTH*%tMn%R6IHHKLR=i#f0}gB70ZU(HCFrJ>EeMXZY(>wLr<kyuNy^vHsQtj-RsRP+kOK!#s;%Bv$ZO4a%SO#Xm5Wg)l"
+    "zjxoSTYunWv8cX<y-HY>BN2$CGJwuE>;Ech`2_75Ybbu@OPPhE$$uRZTf2ub~{G|3y)MLJC!M+762)ms6+yIhUjfRQ!dlOk5"
+    "O36%me+3SoB5r9WrpNLIytZB0)TC+aH&+g+No#jX+Fhjl7hXjz7lIjOtVRlGuXY06+G-kUHc!*de3f6kF2`fc$2)!#Y8=O(t"
+    "L!L$PEQKirlIIbHI9kzqgsC^2$-U2=Y6we1){ciDAvuNlF8bQX1+mtRq<%|pZQom1q|I8T552|nMxWAW`cTt4+~Iggz_^$an"
+    "FB@;tuX+;3@_vqX;%_{sJdRB@BUwm|A)xxu5`|{@fY(G~Hs>5&o)<6HPpRP1~?~CLsEd9rqnOQ(I5biHRF=AUWy!cLRpYMDN"
+    "4>~>=ZYTvcASgv`CPE7vI(Z2u7Url9&DK@V3_gw7FO-{r0}vH0h6AT$73vsDRLQjsYsYfX3Xw|2q!-1U>`Q+ci6qSrimd9jE"
+    "eNl29JgC)b{*kaCkK&8&Ah>9F2zG`HTSzFtQ88aYTV2ukBDipWvK$tCilf0Q>sAmLalTuS>5F6IMaYcq7`I=2{9nx_z=84kJ"
+    "X*(j*18FQl!ZsgTUk`Bt(hU9Hn?miaAs5ZvT+|5c<1ZOQ^pzR(0PnDH!m`RrCncezc{?kL_8*ecaM;tD<zEmT9=_g_r>ID)P"
+    "djMizpZC6I3`BNLGSlx&sC4eNy>zj-uE?zc8=QIx{II1n$fX5FWn2r)}wNr+#~H&rwO+#N-K-;yEa<`cdoWW@M}GA45@KQvx"
+    "l;y1p$jr57-kks((7??N#QbH%)_-Jog9$Bl;w!$*-uGq$_f=SAd&B}c5)DoWj=s1A?kH5|`MWr_d6(UbTevPA*sIb?BxGZB3"
+    "eS@)RN9?3qV^0fZDkxHwE!n6Wz%Wq$9#vB;=l1APaxn}j9_^y6YqX73WlAie5IbE)Jj&yt)6zH7xgX0y&TM{`<hZkA#FoCW!"
+    "1M$Hj4&yS&F>C$$Sl}-fhxBAxCqeGw3k;yK*bbYP<mMu6^{(v)o!A|RJIJ9VFCo6w?5DAv1JFiGQ}ly6w*$xK^Xx%E7g#A(1"
+    "<N`U_{N|ySmwNU)L#%9quXzyOp`FB}D;CQ)equ{i<u%D}|Kwv&w&{Y-!OX7+#Df?XbMf0WJ`Wzo<@B7F5hPzJJOXNl1!)S!C"
+    "}X)8EuS-<M>C=ajwf^NVdI($w}Hj|%H{71{GF-J-i!?%yX18@KCh)^iq-yvJR0y%*LSjR(ox8Yc|58bAK7dExt-FH?o2qQHJ"
+    "^@$1|9!x_&__%3&y@A`Yrw9|5Q6hs7*-K~(u@Jj^>fvcEy3i&(Wzg{d3B*N}cIaIUaC#{6?ilztSY0{)vx7CafN3I%oTrMf7"
+    "48`Z%Z%Zji7bkYvBT&3jPX;8A>28R(wn9kV$5=h?0Drexo$s&g&_Y@VJbzoIv*jx%Hky2xw%WcA-$<H%%CrQf%GW||Ntv05l"
+    "%eBvqrY{;z)<e-b#;^D)(Qd%0mav&5^V-77H<q6q}_mh^|XBpOYEJT#~XSJ!YP+!*q_rrtn3|<b$j<uY&Q5!wSz^l`*L4nro"
+    "Z$4zCsN29j|4k&lV~>t{ZLJsA^r=a;#94#q{A&_GJ?QKzDTcy#y48?j_iQ^7nBHtLHxJUe2`rUV`oHkk_p&YNP@h+o>0;9<*"
+    "v1Ojo<fo`|EE&8xQ>U7S9C{N3mx0Gy{k$LJy~hjqH^QYIkmvgjgRe?ETE#mVw{&2zo2Ote?H#rhasob$>vE0j;fIvZWI_5Vg"
+    "b-{XRiZX_~obY#>5%CS;enLKH*7v;*PZFojKn7MunN30wUSfy#4>PYR`bKl4IRT|5aGl!H#mO1M;zHn5p*{sA%*6ua&_^@^b"
+    "Xp#L^Bb=prxpvkLmg^5Io`)CgZk}1fJwZUP=ch=Q!giXD1>`r;vm+@fxcW3zZ-|bf)t#~_7896aN=9W7+J3QJL^v3)s<dSge"
+    "JPi~7N-FaoXx_~7J~osjowiqU<6l5Lql2fwmlxylx*1TsWg`m20|rqdt{N3a)i(<hZNt+4`;c$n8KAty70Xwe-R*BbH>>^fK"
+    "@k()95Jgg6xTYW<RIxy^Bx8x>$~-oUcK<y!UP`i}q|+iMmLrl8kVqcfmhX5D<N%ZGDDU#E$3Fr7LeLM>APT5?DoKafXIjuj*"
+    "j1^xa<$)R$uU$mtH28Rv$hmY;2#Hq*l&oyS_84$Mw}@c#oJG-9L"
+)
+
+_fonts_cache: dict | None = None
+
+
+def _card_fonts() -> dict:
+    global _fonts_cache
+    if _fonts_cache is None:
+        import base64
+        import zlib
+        raw = zlib.decompress(base64.b85decode("".join(_FONT_BLOB)))
+        _fonts_cache = json.loads(raw.decode("utf-8"))
+    return _fonts_cache
+
+
+def _hex_rgb(text: str) -> tuple:
+    text = text.lstrip("#")
+    return tuple(int(text[i:i + 2], 16) for i in (0, 2, 4))
+
+
+class _PngCanvas:
+    """A supersampled RGB pixel buffer with polygon fills."""
+
+    def __init__(self, w: int, h: int, bg: tuple):
+        self.w, self.h = w * _SHARE_SS, h * _SHARE_SS
+        self.buf = bytearray(bytes(bg) * (self.w * self.h))
+
+    def fill_rect(self, x, y, w, h, rgb) -> None:
+        x0, y0 = int(x * _SHARE_SS), int(y * _SHARE_SS)
+        x1, y1 = int((x + w) * _SHARE_SS), int((y + h) * _SHARE_SS)
+        row = bytes(rgb) * (x1 - x0)
+        for yy in range(y0, y1):
+            o = (yy * self.w + x0) * 3
+            self.buf[o:o + len(row)] = row
+
+    def fill_path(self, contours, rgb) -> None:
+        """Even-odd scanline fill across a set of contours, so letter
+        counters (the hole in an 'o') stay holes."""
+        polys = [[(px * _SHARE_SS, py * _SHARE_SS) for px, py in pts]
+                 for pts in contours if len(pts) >= 3]
+        all_y = [p[1] for poly in polys for p in poly]
+        if not all_y:
+            return
+        edges = []
+        for poly in polys:
+            for i in range(len(poly)):
+                x1, y1 = poly[i]
+                x2, y2 = poly[(i + 1) % len(poly)]
+                if y1 != y2:
+                    edges.append((y1, y2, x1, (x2 - x1) / (y2 - y1)))
+        pix = bytes(rgb)
+        for yy in range(int(min(all_y)), int(max(all_y))):
+            yc = yy + 0.5
+            xs = []
+            for y1, y2, x1, slope in edges:
+                if (y1 <= yc < y2) or (y2 <= yc < y1):
+                    xs.append(x1 + (yc - y1) * slope)
+            if len(xs) < 2:
+                continue
+            xs.sort()
+            base = yy * self.w * 3
+            for i in range(0, len(xs) - 1, 2):
+                xa = max(0, int(xs[i] + 0.5))
+                xb = min(self.w, int(xs[i + 1] + 0.5))
+                if xb > xa:
+                    o = base + xa * 3
+                    self.buf[o:o + (xb - xa) * 3] = pix * (xb - xa)
+
+    def downsample(self) -> bytes:
+        w, h = self.w // _SHARE_SS, self.h // _SHARE_SS
+        out = bytearray(w * h * 3)
+        for y in range(h):
+            rows = []
+            for dy in range(_SHARE_SS):
+                o = (y * _SHARE_SS + dy) * self.w * 3
+                rows.append(self.buf[o:o + self.w * 3])
+            orow = y * w * 3
+            for x in range(w):
+                base = x * _SHARE_SS * 3
+                for ch in range(3):
+                    t = 0
+                    for r in rows:
+                        for dx in range(_SHARE_SS):
+                            t += r[base + dx * 3 + ch]
+                    out[orow + x * 3 + ch] = t // (_SHARE_SS * _SHARE_SS)
+        return bytes(out)
+
+
+def _png_text_width(text: str, font: str, size: float, tracking: float = 0.0) -> float:
+    g = _card_fonts()[font]
+    s = size / g["upem"]
+    total = sum((g["glyphs"].get(ch) or g["glyphs"]["?"])["adv"] * s for ch in text)
+    return total + (tracking * (len(text) - 1) if text else 0.0)
+
+
+def _png_draw_text(cv: _PngCanvas, x: float, y_base: float, text: str,
+                   font: str, size: float, rgb, tracking: float = 0.0,
+                   slant: float = 0.0) -> float:
+    g = _card_fonts()[font]
+    s = size / g["upem"]
+    cursor = x
+    for ch in text:
+        gl = g["glyphs"].get(ch) or g["glyphs"].get("?")
+        if gl is None:
+            continue
+        contours = []
+        for contour in gl["c"]:
+            pts = [(cursor + (fx + slant * fy) * s, y_base - fy * s)
+                   for fx, fy in contour]
+            if len(pts) >= 3:
+                contours.append(pts)
+        if contours:
+            cv.fill_path(contours, rgb)
+        cursor += gl["adv"] * s + tracking
+    return cursor
+
+
+def _rounded_rect_pts(x, y, w, h, r, seg=10):
+    import math
+    pts = []
+    for cx, cy, a0 in ((x + w - r, y + r, -90), (x + w - r, y + h - r, 0),
+                       (x + r, y + h - r, 90), (x + r, y + r, 180)):
+        for i in range(seg + 1):
+            a = math.radians(a0 + i * 90 / seg)
+            pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+    return pts
+
+
+def _png_encode(rgb: bytes, w: int, h: int) -> bytes:
+    import struct
+    import zlib
+    raw = bytearray()
+    stride = w * 3
+    for y in range(h):
+        raw.append(0)
+        raw += rgb[y * stride:(y + 1) * stride]
+    comp = zlib.compress(bytes(raw), 9)
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", comp) + chunk(b"IEND", b""))
+
+
+def render_share_png(review: Review) -> bytes:
+    """The 1200x630 share card as PNG bytes: the render_share_svg layout,
+    rasterized with the embedded DejaVu outlines."""
+    color = _hex_rgb(GRADE_COLORS[review.overall_letter])
+    award = review.awards[0][0] if review.awards else "No awards. A quiet record."
+    bg = _hex_rgb("#fdfcf8")
+    cv = _PngCanvas(_SHARE_W, _SHARE_H, bg)
+    cv.fill_rect(4, 4, 1192, 622, _hex_rgb("#222222"))
+    cv.fill_rect(7, 7, 1186, 616, bg)
+    _png_draw_text(cv, 64, 92, "PERFORMANCE IMPROVEMENT PLAN", "serif", 26,
+                   _hex_rgb("#555555"), tracking=4.0)
+    sub = (f"{review.author} | {review.repo_name} | "
+           f"{review.total_commits} commits reviewed")
+    _png_draw_text(cv, 64, 140, sub, "serif", 19, _hex_rgb("#777777"))
+    cv.fill_path([_rounded_rect_pts(64, 176, 220, 220, 14)], color)
+    letter = review.overall_letter
+    lw = _png_text_width(letter, "serif_bold", 150)
+    _png_draw_text(cv, 174 - lw / 2, 330, letter, "serif_bold", 150,
+                   (255, 255, 255))
+    verdict = verdict_for(review)
+    vsize = 30.0
+    while vsize > 18 and _png_text_width(verdict, "serif", vsize) > 800:
+        vsize -= 1.0
+    _png_draw_text(cv, 330, 238, verdict, "serif", vsize,
+                   _hex_rgb("#222222"), slant=0.18)
+    _png_draw_text(cv, 330, 292, f"Overall score: {review.overall_score:.0f}/100",
+                   "serif", 24, _hex_rgb("#444444"))
+    _png_draw_text(cv, 330, 340, f"Top award: {award}", "serif", 24,
+                   _hex_rgb("#444444"))
+    catch = str(review.highlights.get("top_word") or "n/a")
+    _png_draw_text(cv, 330, 388, f'Catchphrase: "{catch}"', "serif", 24,
+                   _hex_rgb("#444444"))
+    cv.fill_rect(64, 470, 1072, 1, _hex_rgb("#222222"))
+    _png_draw_text(cv, 64, 530, "My git history put me on a PIP. Yours can too:",
+                   "serif", 22, _hex_rgb("#333333"))
+    _png_draw_text(cv, 64, 572, "pip install on-a-pip", "mono", 26,
+                   _hex_rgb("#111111"))
+    note = "Not for employment decisions."
+    nw = _png_text_width(note, "serif", 15)
+    _png_draw_text(cv, 1136 - nw, 572, note, "serif", 15, _hex_rgb("#999999"))
+    return _png_encode(cv.downsample(), _SHARE_W, _SHARE_H)
+
+
 def boards_to_csv(rows: list[tuple[str, Review]], with_repo: bool) -> str:
     import csv
     import io
@@ -1657,7 +2222,9 @@ def render_vs_markdown(a: Review, b: Review) -> str:
 
 
 def scan_repos(root: str, persona: str = "corporate", today: date | None = None,
-               max_commits: int = 5000, include_bots: bool = False) -> list[tuple[str, Review]]:
+               max_commits: int = 5000, include_bots: bool = False,
+               exclude_authors: list[str] | None = None,
+               exclude_paths: list[str] | None = None) -> list[tuple[str, Review]]:
     """Review the top author of every git repo directly inside a folder."""
     today = today or date.today()
     results: list[tuple[str, Review]] = []
@@ -1672,15 +2239,32 @@ def scan_repos(root: str, persona: str = "corporate", today: date | None = None,
             commits = collect_commits(path, max_commits)
             if not commits:
                 continue
-            stats, file_totals, paths_by_sha = collect_numstat(path, {c.sha for c in commits})
+            collected = commits
+            commits, excl_a = filter_excluded_authors(commits, exclude_authors or [])
+            if not commits:
+                continue
+            stats, file_totals, paths_by_sha = collect_numstat_windowed(
+                path, collected, commits)
             for c in commits:
                 if c.sha in stats:
                     c.added, c.deleted, c.files = stats[c.sha]
                     c.paths = tuple(paths_by_sha.get(c.sha, ()))
+            commits, excl_p = filter_excluded_paths(commits, exclude_paths or [])
+            if not commits:
+                continue
+            if excl_p:
+                stats, file_totals, paths_by_sha = collect_numstat_windowed(
+                    path, collected, commits)
+                for c in commits:
+                    if c.sha in stats:
+                        c.added, c.deleted, c.files = stats[c.sha]
+                        c.paths = tuple(paths_by_sha.get(c.sha, ()))
             markers = collect_markers(path)
             review = analyze(path, commits, markers, None, today,
                              file_totals=file_totals, persona=persona,
                              include_bots=include_bots)
+            review.excluded_author_commits = excl_a
+            review.excluded_path_commits = excl_p
             results.append((name, review))
         except PipError:
             continue
@@ -1750,7 +2334,7 @@ def render_html(review: Review) -> str:
 
 def review_to_json(review: Review) -> dict:
     badge_message, badge_hex, badge_name = _authorship_badge_data(review)
-    return {
+    data = {
         "tool": "on-a-pip", "version": __version__,
         "repo": review.repo_name, "author": review.author,
         "review_date": review.review_date.isoformat(),
@@ -1786,6 +2370,11 @@ def review_to_json(review: Review) -> dict:
         "persona": review.persona,
         "highlights": {k: v for k, v in review.highlights.items()},
     }
+    if review.excluded_author_commits:
+        data["excluded_author_commits"] = review.excluded_author_commits
+    if review.excluded_path_commits:
+        data["excluded_path_commits"] = review.excluded_path_commits
+    return data
 
 
 REFERENCE_OPENERS = {
@@ -1821,9 +2410,9 @@ def render_readme_section(review: Review, card_file: str = "pip-card.svg",
     return (
         f"{README_START}\n"
         f"## My PIP review\n\n"
-        f"![My PIP grade]({badge_file})\n\n"
-        f"![Authorship]({authorship_badge_file})\n\n"
-        f"![PIP report card]({card_file})\n\n"
+        f"[![My PIP grade]({badge_file})](https://github.com/littlestjames82-sys/pip-pip)\n\n"
+        f"[![Authorship]({authorship_badge_file})](https://github.com/littlestjames82-sys/pip-pip)\n\n"
+        f"[![PIP report card]({card_file})](https://github.com/littlestjames82-sys/pip-pip)\n\n"
         f"**Grade: {review.overall_letter} ({review.overall_score:.0f}/100)** · "
         f"{review.total_commits} commits reviewed · Top award: {award} · "
         f"Reviewed {review.review_date.isoformat()}\n\n"
@@ -2019,6 +2608,18 @@ def render_coach_markdown(review: Review) -> str:
     return "\n".join(out)
 
 
+def coach_to_json(review: Review) -> dict:
+    """The coaching plan as data, so --coach --json carries the plan
+    itself and not only the review it was derived from."""
+    return {
+        "author": review.author, "repo": review.repo_name,
+        "grade": review.overall_letter,
+        "score": round(review.overall_score, 1),
+        "weeks": [{"week": week, "category": cat, "drill": drill, "check": check}
+                  for week, cat, drill, check in coach_plan(review)],
+    }
+
+
 def parse_tz(text: str):
     """Parse a --tz value: an IANA name (Europe/Berlin) or a fixed offset
     like UTC+05:30 / UTC-4. Returns a tzinfo; PipError with guidance if not."""
@@ -2075,6 +2676,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--keep", action="store_true",
                     help="with a URL: keep the clone afterwards and print where it is")
     ap.add_argument("--author", help="review only commits by authors matching this text (default: most prolific author)")
+    ap.add_argument("--exclude-author", action="append", metavar="TEXT",
+                    help="leave commits by authors matching this text (name or email) out of the review entirely; repeat the flag or comma-separate for several")
+    ap.add_argument("--exclude-path", action="append", metavar="PATH",
+                    help="leave commits that touch only this path prefix or glob out of the review entirely; repeat the flag or comma-separate for several")
     ap.add_argument("--max-commits", type=int, default=10000, help="cap on commits examined (default 10000)")
     ap.add_argument("--days", type=int, help="review only the last N days of history (anchored at the most recent commit)")
     ap.add_argument("--since", metavar="YYYY-MM-DD", help="review only commits on or after this date")
@@ -2115,6 +2720,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="review only the commits that touched this file")
     ap.add_argument("--fail-below", choices=["A", "B", "C", "D", "F"], metavar="GRADE",
                     help="exit with code 3 if the overall grade is worse than GRADE (a novelty CI gate; not an employment tool)")
+    ap.add_argument("--goal", type=float, metavar="SCORE",
+                    help="a target you set for yourself: print whether the overall score meets SCORE (0 to 100), and exit with code 3 while it is under it")
     ap.add_argument("--include-bots", action="store_true",
                     help="include bot authors (dependabot and friends) instead of excluding them by default")
     ap.add_argument("--tz", metavar="TZ",
@@ -2124,7 +2731,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--include-generated", action="store_true",
                     help="count lockfiles and minified files in churn (excluded by default)")
     ap.add_argument("--share", metavar="FILE",
-                    help="also write the 1200x630 share card (SVG) to this file")
+                    help="also write the 1200x630 share card to this file (SVG, or PNG when the file name ends in .png)")
     ap.add_argument("--csv", action="store_true",
                     help="with --leaderboard, --scan, or --org, print CSV instead of the board")
     ap.add_argument("--md", metavar="FILE", help="write the full review as Markdown")
@@ -2184,7 +2791,10 @@ def main(argv: list[str] | None = None) -> int:
             return 2
     if args.history:
         entries = load_history(progress_key)
-        if not entries:
+        if args.json:
+            print(json.dumps({"repo": os.path.basename(repo) or repo,
+                              "history": entries}, indent=2, default=str))
+        elif not entries:
             print("No review history yet for this repository. Run a review first; history starts there.")
         else:
             print(render_history(entries, os.path.basename(repo) or repo))
@@ -2200,7 +2810,9 @@ def main(argv: list[str] | None = None) -> int:
         if not os.path.isdir(repo):
             print(f"on-a-pip: {args.repo} is not a directory to scan", file=sys.stderr)
             return 2
-        results = scan_repos(repo, persona=args.persona, include_bots=args.include_bots)
+        results = scan_repos(repo, persona=args.persona, include_bots=args.include_bots,
+                             exclude_authors=split_flag_values(args.exclude_author),
+                             exclude_paths=split_flag_values(args.exclude_path))
         if not results:
             print("on-a-pip: no git repositories with commits found in that folder", file=sys.stderr)
             return 2
@@ -2220,6 +2832,7 @@ def main(argv: list[str] | None = None) -> int:
                                   branch=args.branch, path=args.path)
         if not commits:
             raise PipError("this repository has no commits yet. Management cannot review potential.")
+        collected = commits
         commits = scope_commits(commits, args.days)
         if args.since or args.until:
             try:
@@ -2230,12 +2843,18 @@ def main(argv: list[str] | None = None) -> int:
             commits = [c for c in commits if lo <= c.when.date() <= hi]
         if not commits:
             raise PipError("no commits in the requested period. Management cannot review a rumor.")
+        exclude_authors = split_flag_values(args.exclude_author)
+        exclude_paths = split_flag_values(args.exclude_path)
+        commits, excl_author_n = filter_excluded_authors(commits, exclude_authors)
+        if not commits:
+            raise PipError("no commits left once the excluded authors are removed. "
+                           "Management cannot review an empty chair.")
         if len(commits) >= 2000:
             print(f"on-a-pip: {len(commits):,} commits in the record; weighing the "
                   "evidence (line counts can take a moment on large histories)...",
                   file=sys.stderr)
-        stats, file_totals, paths_by_sha = collect_numstat(
-            repo, {c.sha for c in commits}, branch=args.branch, path=args.path,
+        stats, file_totals, paths_by_sha = collect_numstat_windowed(
+            repo, collected, commits, branch=args.branch, path=args.path,
             exclude_generated=not args.include_generated)
         for c in commits:
             if c.sha in stats:
@@ -2247,6 +2866,20 @@ def main(argv: list[str] | None = None) -> int:
                        if any(p == target or p.endswith("/" + target) for p in c.paths)]
             if not commits:
                 raise PipError(f"no commits touched '{args.blame}' in this repository's history.")
+        commits, excl_path_n = filter_excluded_paths(commits, exclude_paths)
+        if not commits:
+            raise PipError("no commits left once the excluded paths are removed. "
+                           "Management cannot review an empty chair.")
+        if excl_path_n:
+            # Refresh the file totals so the excluded churn leaves the
+            # record entirely, not just the commit list.
+            stats, file_totals, paths_by_sha = collect_numstat_windowed(
+                repo, collected, commits, branch=args.branch, path=args.path,
+                exclude_generated=not args.include_generated)
+            for c in commits:
+                if c.sha in stats:
+                    c.added, c.deleted, c.files = stats[c.sha]
+                    c.paths = tuple(paths_by_sha.get(c.sha, ()))
         markers = collect_markers(repo)
         if args.vs:
             first = analyze(repo, commits, markers, args.vs[0], date.today(),
@@ -2255,6 +2888,9 @@ def main(argv: list[str] | None = None) -> int:
             second = analyze(repo, commits, markers, args.vs[1], date.today(),
                              file_totals=file_totals, persona=args.persona,
                              include_bots=args.include_bots, tz=tzinfo_obj)
+            for r in (first, second):
+                r.excluded_author_commits = excl_author_n
+                r.excluded_path_commits = excl_path_n
             if args.json:
                 print(json.dumps({"versus": [review_to_json(first), review_to_json(second)]},
                                  indent=2, default=str))
@@ -2271,6 +2907,9 @@ def main(argv: list[str] | None = None) -> int:
                                 include_bots=args.include_bots, tz=tzinfo_obj)
             if not board:
                 raise PipError("no author has enough commits to rank yet")
+            for r in board:
+                r.excluded_author_commits = excl_author_n
+                r.excluded_path_commits = excl_path_n
             repo_name = os.path.basename(repo) or repo
             pairs = pair_stats(commits)
             if args.json:
@@ -2286,6 +2925,8 @@ def main(argv: list[str] | None = None) -> int:
         review = analyze(repo, commits, markers, args.author, date.today(),
                          file_totals=file_totals, persona=args.persona,
                          include_bots=args.include_bots, tz=tzinfo_obj)
+        review.excluded_author_commits = excl_author_n
+        review.excluded_path_commits = excl_path_n
         if args.blame:
             review.repo_name = f"{review.repo_name} :: {args.blame}"
     except PipError as e:
@@ -2300,14 +2941,38 @@ def main(argv: list[str] | None = None) -> int:
         print("Note: you are reviewing someone else's record. PIP is a joke best "
               "told by the person themselves; share it with them, not about them.",
               file=sys.stderr)
-    if args.json:
-        print(json.dumps(review_to_json(review), indent=2, default=str))
+    goal_info = None
+    goal_line = None
+    if args.goal is not None:
+        score = review.overall_score
+        met = score >= args.goal
+        goal_info = {"target": args.goal, "score": round(score, 1),
+                     "met": met,
+                     "short_by": round(max(args.goal - score, 0.0), 1)}
+        if met:
+            goal_line = f"Goal met: {score:.1f} >= {args.goal:g}"
+        else:
+            goal_line = (f"Goal missed: {score:.1f} vs goal {args.goal:g}, "
+                         f"{args.goal - score:.1f} short")
+    if args.coach and args.json:
+        payload = {"coach": coach_to_json(review),
+                   "review": review_to_json(review)}
+        if goal_info is not None:
+            payload["goal"] = goal_info
+        print(json.dumps(payload, indent=2, default=str))
+    elif args.json:
+        payload = review_to_json(review)
+        if goal_info is not None:
+            payload["goal"] = goal_info
+        print(json.dumps(payload, indent=2, default=str))
     elif args.coach:
         print(render_coach(review))
     elif args.year:
         print(render_wrapped(review, args.year))
     else:
         print(render_terminal(review, previous=previous))
+    if goal_line is not None and not args.json:
+        print(goal_line)
     if not args.blame:
         save_current(progress_key, review)
     if args.md:
@@ -2326,8 +2991,12 @@ def main(argv: list[str] | None = None) -> int:
             f.write(render_wrapped_svg(review, args.year) if args.year else render_svg(review))
         print(f"SVG report card written to {args.svg}")
     if args.share:
-        with open(args.share, "w", encoding="utf-8") as f:
-            f.write(render_share_svg(review))
+        if args.share.lower().endswith(".png"):
+            with open(args.share, "wb") as f:
+                f.write(render_share_png(review))
+        else:
+            with open(args.share, "w", encoding="utf-8") as f:
+                f.write(render_share_svg(review))
         print(f"Share card (1200x630) written to {args.share}")
         print(f"Post text: My git history just put me on a Performance Improvement Plan. "
               f"Grade: {review.overall_letter} ({review.overall_score:.0f}/100). "
@@ -2392,6 +3061,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"on-a-pip: grade {review.overall_letter} is below the required "
                   f"{args.fail_below}. The gate has spoken.", file=sys.stderr)
             return 3
+    if args.goal is not None and review.overall_score < args.goal:
+        return 3
     return 0
 
 

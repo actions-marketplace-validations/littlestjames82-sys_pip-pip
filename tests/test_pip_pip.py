@@ -1489,13 +1489,15 @@ class AuthorshipBadgeTest(unittest.TestCase):
             self.assertEqual(f.read(), pip_pip.render_authorship_badge(review))
         with open(os.path.join(repo, "README.md")) as f:
             text = f.read()
-        grade_line = "![My PIP grade](pip-badge.svg)"
-        auth_line = "![Authorship](pip-authorship-badge.svg)"
+        grade_line = ("[![My PIP grade](pip-badge.svg)]"
+                      "(https://github.com/littlestjames82-sys/pip-pip)")
+        auth_line = ("[![Authorship](pip-authorship-badge.svg)]"
+                     "(https://github.com/littlestjames82-sys/pip-pip)")
         self.assertIn(grade_line, text)
         self.assertIn(auth_line, text)
         self.assertLess(text.index(grade_line), text.index(auth_line))
         self.assertLess(text.index(auth_line),
-                        text.index("![PIP report card](pip-card.svg)"))
+                        text.index("[![PIP report card](pip-card.svg)]"))
 
     def test_readme_section_default_is_unchanged_shape(self):
         # The section still opens with the grade badge and closes with
@@ -1504,3 +1506,373 @@ class AuthorshipBadgeTest(unittest.TestCase):
         self.assertTrue(section.startswith(pip_pip.README_START))
         self.assertTrue(section.endswith(pip_pip.README_END))
         self.assertIn("The record speaks for itself.", section)
+
+    def test_readme_section_images_link_to_the_repo(self):
+        # 1.7.0: every image in the section is wrapped in a link to the
+        # PIP repo, github-readme-stats style, so a profile showing the
+        # card is one click from the tool. Nothing else in the section
+        # changed: the grade line and footer stay byte-identical.
+        section = pip_pip.render_readme_section(self.solo_review)
+        repo = "https://github.com/littlestjames82-sys/pip-pip"
+        for alt, fname in (("My PIP grade", "pip-badge.svg"),
+                           ("Authorship", "pip-authorship-badge.svg"),
+                           ("PIP report card", "pip-card.svg")):
+            self.assertIn(f"[![{alt}]({fname})]({repo})", section)
+            self.assertNotIn(f"\n![{alt}]({fname})\n", section)
+        self.assertIn("**Grade: ", section)
+        self.assertIn("commits reviewed · Top award: ", section)
+
+
+class V12FeaturesTest(unittest.TestCase):
+    """1.5.0: --exclude-author / --exclude-path, .git-blame-ignore-revs,
+    and the --json parity fixes for --history and --coach."""
+
+    def _quiet_main(self, argv):
+        import contextlib
+        import io
+        buf = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
+            rc = pip_pip.main(argv)
+        return rc, buf.getvalue()
+
+    def _two_author_repo(self, tmp, name="two"):
+        repo = os.path.join(tmp, name)
+        make_repo(repo)
+        for i in range(8):
+            commit(repo, at(80 - i * 7, 10),
+                   f"explained improvement number {i} for the record",
+                   files={"src/app.py": "x\n"} if i == 0 else None,
+                   append={"src/app.py": f"# dev {i}\n"} if i > 0 else None)
+        for i in range(6):
+            commit(repo, at(75 - i * 7, 11),
+                   f"explained side contribution number {i} on record",
+                   files={"docs/guide.md": "g\n"} if i == 0 else None,
+                   append={"docs/guide.md": f"# other {i}\n"} if i > 0 else None,
+                   author="Other Person <other@example.com>")
+        return repo
+
+    def test_filter_helpers(self):
+        def C(paths=(), author="Dev", email="dev@example.com"):
+            return pip_pip.Commit(
+                sha="x" * 40, author=author, email=email,
+                when=datetime(2026, 1, 1, tzinfo=UTC),
+                subject="s", body="", paths=paths)
+        kept, n = pip_pip.filter_excluded_paths(
+            [C(("docs/a.md",)), C(("src/a.py", "docs/b.md")), C(("src/a.py",)), C(())],
+            ["docs"])
+        # docs-only drops; mixed and src-only stay; a pathless commit stays.
+        self.assertEqual((len(kept), n), (3, 1))
+        kept, n = pip_pip.filter_excluded_paths([C(("docs/a.md",))], ["docs/*"])
+        self.assertEqual((len(kept), n), (0, 1))
+        kept, n = pip_pip.filter_excluded_authors(
+            [C(author="Ann"), C(author="Bob", email="bob@x.io")], ["bob@"])
+        self.assertEqual((len(kept), n), (1, 1))
+        self.assertEqual(pip_pip.split_flag_values(["a,b", " c ", ""]), ["a", "b", "c"])
+        self.assertEqual(pip_pip.split_flag_values(None), [])
+
+    def test_exclude_author_filters_and_reports(self):
+        tmp = tempfile.mkdtemp()
+        repo = self._two_author_repo(tmp)
+        rc, out = self._quiet_main([repo, "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertEqual(data["total_commits"], 8)
+        self.assertNotIn("excluded_author_commits", data)
+        rc, out = self._quiet_main([repo, "--exclude-author", "other", "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertEqual(data["total_commits"], 8)
+        self.assertEqual(data["excluded_author_commits"], 6)
+        rc, out = self._quiet_main([repo, "--exclude-author", "Other Person"])
+        self.assertEqual(rc, 0)
+        self.assertIn("6 commits excluded by --exclude-author", out)
+        # Comma-separated values in a single flag occurrence work too.
+        rc, out = self._quiet_main([repo, "--exclude-author", "other,nobody", "--json"])
+        self.assertEqual(json.loads(out)["excluded_author_commits"], 6)
+        # Excluding everyone is an error, not an empty review.
+        rc, _ = self._quiet_main([repo, "--exclude-author", "other,dev@"])
+        self.assertEqual(rc, 2)
+
+    def test_exclude_author_reaches_leaderboard(self):
+        tmp = tempfile.mkdtemp()
+        repo = self._two_author_repo(tmp)
+        rc, out = self._quiet_main([repo, "--leaderboard", "--json"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(json.loads(out)["leaderboard"]), 2)
+        rc, out = self._quiet_main([repo, "--leaderboard",
+                                    "--exclude-author", "other", "--json"])
+        self.assertEqual(rc, 0)
+        board = json.loads(out)["leaderboard"]
+        self.assertEqual(len(board), 1)
+        self.assertEqual(board[0]["excluded_author_commits"], 6)
+
+    def test_exclude_path_filters_and_reports(self):
+        tmp = tempfile.mkdtemp()
+        repo = os.path.join(tmp, "paths")
+        make_repo(repo)
+        for i in range(5):
+            commit(repo, at(60 - i * 7, 10),
+                   f"explained source change number {i} for the record",
+                   files={"src/app.py": "x\n"} if i == 0 else None,
+                   append={"src/app.py": f"# {i}\n"} if i > 0 else None)
+        for i in range(3):
+            commit(repo, at(55 - i * 7, 10),
+                   f"explained documentation pass number {i} on record",
+                   files={"docs/guide.md": "g\n"} if i == 0 else None,
+                   append={"docs/guide.md": f"# {i}\n"} if i > 0 else None)
+        commit(repo, at(20, 10), "explained change spanning code and docs",
+               append={"src/app.py": "# both\n", "docs/guide.md": "# both\n"})
+        rc, out = self._quiet_main([repo, "--json"])
+        self.assertEqual(json.loads(out)["total_commits"], 9)
+        rc, out = self._quiet_main([repo, "--exclude-path", "docs", "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        # The three docs-only commits leave; the mixed commit stays.
+        self.assertEqual(data["total_commits"], 6)
+        self.assertEqual(data["excluded_path_commits"], 3)
+        rc, out = self._quiet_main([repo, "--exclude-path", "docs/*", "--json"])
+        self.assertEqual(json.loads(out)["excluded_path_commits"], 3)
+        rc, out = self._quiet_main([repo, "--exclude-path", "docs"])
+        self.assertIn("3 commits excluded by --exclude-path", out)
+
+    def test_blame_ignore_revs_honored(self):
+        def build(tmp, name, with_ignore):
+            repo = os.path.join(tmp, name)
+            make_repo(repo)
+            commit(repo, at(700, 10), "add the module with its obligation",
+                   files={"app.py": "# TODO: ancient obligation\nprint('v1')\n"})
+            commit(repo, at(30, 10), "mass reformat of the entire codebase",
+                   files={"app.py": "  # TODO: ancient obligation\nprint('v1')\n"})
+            if with_ignore:
+                sha = subprocess.run(
+                    ["git", "-C", repo, "rev-parse", "HEAD"],
+                    capture_output=True, text=True, check=True).stdout.strip()
+                commit(repo, at(20, 10), "record the reformat for blame",
+                       files={".git-blame-ignore-revs": sha + "\n",
+                              "notes.txt": "n\n"})
+            return repo
+        tmp = tempfile.mkdtemp()
+        plain = build(tmp, "plain", False)
+        markers = pip_pip.collect_markers(plain)
+        todo = next(m for m in markers if m.kind == "TODO")
+        self.assertIsNotNone(todo.born)
+        self.assertLess((date.today() - todo.born).days, 60)
+        ignored = build(tmp, "ignored", True)
+        markers = pip_pip.collect_markers(ignored)
+        todo = next(m for m in markers if m.kind == "TODO")
+        self.assertIsNotNone(todo.born)
+        self.assertGreater((date.today() - todo.born).days, 600)
+
+    def test_history_json(self):
+        tmp = tempfile.mkdtemp()
+        repo = os.path.join(tmp, "histjson")
+        make_repo(repo)
+        commit(repo, at(9, 10), "a documented change for history", files={"a.py": "x\n"})
+        commit(repo, at(4, 10), "a second explained improvement on record",
+               append={"a.py": "y\n"})
+        self.assertEqual(self._quiet_main([repo])[0], 0)
+        self.assertEqual(self._quiet_main([repo])[0], 0)
+        rc, out = self._quiet_main([repo, "--history", "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertEqual(len(data["history"]), 2)
+        self.assertIn("overall_letter", data["history"][0])
+
+    def test_coach_json_includes_the_plan(self):
+        tmp = tempfile.mkdtemp()
+        repo = os.path.join(tmp, "coachjson")
+        make_repo(repo)
+        commit(repo, at(9, 10), "a documented change for coaching", files={"a.py": "x\n"})
+        commit(repo, at(4, 10), "a second explained improvement on record",
+               append={"a.py": "y\n"})
+        rc, out = self._quiet_main([repo, "--coach", "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertEqual(len(data["coach"]["weeks"]), 4)
+        for wk in data["coach"]["weeks"]:
+            self.assertIn("category", wk)
+            self.assertIn("drill", wk)
+            self.assertIn("check", wk)
+        self.assertIn("overall", data["review"])
+
+    def test_share_png_is_a_real_png(self):
+        import struct
+        import zlib
+        MessyDevTest.setUpClass()
+        review = MessyDevTest.review
+        data = pip_pip.render_share_png(review)
+        self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
+        # IHDR: 1200x630, 8-bit RGB.
+        self.assertEqual(struct.unpack(">II", data[16:24]), (1200, 630))
+        self.assertEqual(data[24], 8)
+        self.assertEqual(data[25], 2)
+        # Deterministic: the same review renders byte-identical cards.
+        self.assertEqual(data, pip_pip.render_share_png(review))
+        # Decode and spot-check pixels: background at the corner inside
+        # the border, and the grade color at the center of the grade box.
+        pos = 8
+        idat = b""
+        while pos < len(data):
+            ln, tag = struct.unpack(">I4s", data[pos:pos + 8])
+            if tag == b"IDAT":
+                idat += data[pos + 8:pos + 8 + ln]
+            pos += 12 + ln
+        raw = zlib.decompress(idat)
+        stride = 1200 * 3 + 1
+
+        def px(x, y):
+            o = y * stride + 1 + x * 3
+            return tuple(raw[o:o + 3])
+        self.assertEqual(px(20, 20), (0xFD, 0xFC, 0xF8))
+        self.assertEqual(px(174, 286),
+                         tuple(bytes.fromhex(
+                             pip_pip.GRADE_COLORS[review.overall_letter][1:])))
+
+    def test_share_flag_writes_png_or_svg_by_extension(self):
+        tmp = tempfile.mkdtemp()
+        repo = os.path.join(tmp, "shareflag")
+        make_repo(repo)
+        commit(repo, at(9, 10), "a documented change for sharing", files={"a.py": "x\n"})
+        commit(repo, at(4, 10), "a second explained improvement on record",
+               append={"a.py": "y\n"})
+        png_path = os.path.join(tmp, "card.png")
+        rc, _ = self._quiet_main([repo, "--share", png_path])
+        self.assertEqual(rc, 0)
+        with open(png_path, "rb") as f:
+            self.assertTrue(f.read(8) == b"\x89PNG\r\n\x1a\n")
+        svg_path = os.path.join(tmp, "card.svg")
+        rc, _ = self._quiet_main([repo, "--share", svg_path])
+        self.assertEqual(rc, 0)
+        with open(svg_path, encoding="utf-8") as f:
+            self.assertTrue(f.read(200).startswith("<svg"))
+
+
+class V13FeaturesTest(unittest.TestCase):
+    """1.6.0: --goal (the self-challenge spelling of the gate) and the
+    windowed numstat walk (the weighing pass stops at the graded window)."""
+
+    def _quiet_main(self, argv):
+        import contextlib
+        import io
+        buf = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
+            rc = pip_pip.main(argv)
+        return rc, buf.getvalue()
+
+    # -- --goal ------------------------------------------------------
+
+    def test_goal_met_prints_line_and_exits_zero(self):
+        MessyDevTest.setUpClass()
+        repo = MessyDevTest.repo
+        score = MessyDevTest.review.overall_score
+        rc, out = self._quiet_main([repo, "--goal", "10"])
+        self.assertEqual(rc, 0)
+        self.assertIn(f"Goal met: {score:.1f} >= 10", out)
+
+    def test_goal_missed_prints_gap_and_exits_with_gate_code(self):
+        MessyDevTest.setUpClass()
+        repo = MessyDevTest.repo
+        score = MessyDevTest.review.overall_score
+        rc, out = self._quiet_main([repo, "--goal", "99"])
+        # The gate code is 3, the same code --fail-below has always used.
+        self.assertEqual(rc, 3)
+        self.assertIn(
+            f"Goal missed: {score:.1f} vs goal 99, {99 - score:.1f} short", out)
+
+    def test_goal_and_fail_below_both_apply(self):
+        MessyDevTest.setUpClass()
+        repo = MessyDevTest.repo  # grade C: clears a D gate, misses a B gate
+        rc, _ = self._quiet_main([repo, "--goal", "10", "--fail-below", "D"])
+        self.assertEqual(rc, 0)
+        rc, _ = self._quiet_main([repo, "--goal", "10", "--fail-below", "B"])
+        self.assertEqual(rc, 3)
+        rc, _ = self._quiet_main([repo, "--goal", "99", "--fail-below", "D"])
+        self.assertEqual(rc, 3)
+
+    def test_goal_json_key_only_with_goal(self):
+        MessyDevTest.setUpClass()
+        repo = MessyDevTest.repo
+        score = MessyDevTest.review.overall_score
+        rc, out = self._quiet_main([repo, "--json", "--goal", "10"])
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertIn("goal", data)
+        self.assertEqual(data["goal"]["target"], 10.0)
+        self.assertEqual(data["goal"]["score"], round(score, 1))
+        self.assertTrue(data["goal"]["met"])
+        self.assertEqual(data["goal"]["short_by"], 0.0)
+        rc, out = self._quiet_main([repo, "--json"])
+        self.assertEqual(rc, 0)
+        self.assertNotIn("goal", json.loads(out))
+        rc, out = self._quiet_main([repo, "--json", "--goal", "99"])
+        self.assertEqual(rc, 3)
+        data = json.loads(out)
+        self.assertFalse(data["goal"]["met"])
+        self.assertEqual(data["goal"]["short_by"], round(99 - score, 1))
+
+    # -- windowed numstat ---------------------------------------------
+
+    def _fake_commits(self, n):
+        when = datetime(2026, 1, 1, tzinfo=UTC)
+        return [pip_pip.Commit(sha=f"{i:040x}", author="Dev", email="d@e.c",
+                               when=when, subject="s", body="")
+                for i in range(n)]
+
+    def test_numstat_walk_cap_tracks_window(self):
+        collected = self._fake_commits(100)
+        self.assertEqual(pip_pip.numstat_walk_cap(collected, []), 5000)
+        self.assertEqual(pip_pip.numstat_walk_cap(collected, collected[:3]), 19)
+        self.assertEqual(pip_pip.numstat_walk_cap(collected, collected), 116)
+        big = self._fake_commits(6000)
+        self.assertEqual(pip_pip.numstat_walk_cap(big, big), 5000)
+
+    def _churn_repo(self, tmp, n=12):
+        repo = os.path.join(tmp, "churn")
+        make_repo(repo)
+        for i in range(n):
+            commit(repo, at(200 - i * 10, 10),
+                   f"explained change number {i} for the record",
+                   files={"app.py": f"seed of commit {i}\n"} if i == 0 else None,
+                   append={"app.py": f"extra line from commit {i}\n"}
+                   if i > 0 else None)
+        return repo
+
+    def test_windowed_numstat_matches_full_walk(self):
+        tmp = tempfile.mkdtemp()
+        repo = self._churn_repo(tmp)
+        collected = pip_pip.collect_commits(repo, 10000)
+        self.assertEqual(len(collected), 12)
+        for kept in (collected[:4], collected[:1], collected[::3], collected):
+            self.assertLess(pip_pip.numstat_walk_cap(collected, kept), 5000)
+            windowed = pip_pip.collect_numstat_windowed(repo, collected, kept)
+            full = pip_pip.collect_numstat(repo, {c.sha for c in kept})
+            self.assertEqual(windowed, full)
+
+    def test_windowed_review_matches_full_review(self):
+        tmp = tempfile.mkdtemp()
+        repo = self._churn_repo(tmp)
+        markers = pip_pip.collect_markers(repo)
+
+        def build(windowed):
+            collected = pip_pip.collect_commits(repo, 10000)
+            kept = collected[:5]
+            if windowed:
+                stats, totals, paths = pip_pip.collect_numstat_windowed(
+                    repo, collected, kept)
+            else:
+                stats, totals, paths = pip_pip.collect_numstat(
+                    repo, {c.sha for c in kept})
+            for c in kept:
+                if c.sha in stats:
+                    c.added, c.deleted, c.files = stats[c.sha]
+                    c.paths = tuple(paths.get(c.sha, ()))
+            return pip_pip.analyze(repo, kept, markers, None, date.today(),
+                                   file_totals=totals)
+
+        a = build(True)
+        b = build(False)
+        self.assertEqual(a.overall_score, b.overall_score)
+        self.assertEqual([c.score for c in a.categories],
+                         [c.score for c in b.categories])
